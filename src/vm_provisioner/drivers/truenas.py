@@ -253,6 +253,29 @@ class TrueNASDriver(BaseDriver):
         host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
         return f"ssh root@{host} 'dd of=/dev/zvol/{zvol} bs=4M status=progress conv=fsync' < {image}"
 
+    def stream_image(self, image: Path) -> None:
+        """Stream the verified raw cloud image to the TrueNAS zvol over SSH."""
+        import subprocess
+
+        zvol = self._zvol_path()
+        host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
+        cmd = [
+            "ssh",
+            f"root@{host}",
+            f"dd of=/dev/zvol/{zvol} bs=4M status=progress conv=fsync",
+        ]
+        log.info("Streaming base image to TrueNAS zvol over SSH...")
+        log.info("Executing: %s < %s", " ".join(cmd), image)
+        with open(image, "rb") as f:
+            res = subprocess.run(cmd, stdin=f, check=False)
+        if res.returncode != 0:
+            raise DriverError(
+                f"SSH image streaming to root@{host} failed (exit {res.returncode}).\n"
+                f"Ensure SSH access to TrueNAS root is permitted, or run manually:\n"
+                f"    {self.image_stream_command(image)}"
+            )
+        log.info("Base image successfully streamed to /dev/zvol/%s", zvol)
+
     def upload_file(self, local_path: Path, remote_dest: str) -> None:
         """Upload a file (e.g. cidata.iso) to TrueNAS SCALE via filesystem/put multipart upload."""
         import uuid
@@ -349,17 +372,12 @@ class TrueNASDriver(BaseDriver):
         vm_id = result["id"]
 
         # 2. Attach virtual hardware devices over WebSocket
+        # IMPORTANT: DISK must have order 1000 so TrueNAS assigns bootindex=1
+        # CDROM must have order 1002 so TrueNAS assigns bootindex=2
         devices = [
             {
                 "vm": vm_id,
-                "attributes": {
-                    "dtype": "NIC",
-                    "type": "VIRTIO",
-                    "mac": cfg.mac_address,
-                },
-            },
-            {
-                "vm": vm_id,
+                "order": 1000,
                 "attributes": {
                     "dtype": "DISK",
                     "type": "VIRTIO",
@@ -368,6 +386,16 @@ class TrueNASDriver(BaseDriver):
             },
             {
                 "vm": vm_id,
+                "order": 1001,
+                "attributes": {
+                    "dtype": "NIC",
+                    "type": "VIRTIO",
+                    "mac": cfg.mac_address,
+                },
+            },
+            {
+                "vm": vm_id,
+                "order": 1002,
                 "attributes": {
                     "dtype": "CDROM",
                     "path": iso_dest,
