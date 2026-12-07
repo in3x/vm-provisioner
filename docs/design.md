@@ -75,7 +75,8 @@ The guest operating system is configured using Cloud-Init's `NoCloud` datasource
    - `local-hostname`: Set to `<vm_name>`.
 3. **`network-config`**:
    - Netplan v2 configuration matching the physical MAC address of the virtual NIC.
-   - Static IP address, subnet CIDR, default gateway, and DNS servers (or DHCP toggle).
+   - **DHCP by default**: Defaults to `mode = "dhcp"`. We strongly recommend using **static DHCP reservations (leases)** on your router or DHCP server bound to the generated MAC address, rather than hardcoding static routing inside the guest.
+   - Optional static assignment: Subnet CIDR, default gateway, and DNS servers when `mode = "static"`.
 
 ---
 

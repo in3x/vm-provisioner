@@ -284,23 +284,49 @@ class TrueNASDriver(BaseDriver):
     def wait_for_ssh(self, timeout_sec: int = 600, poll_sec: int = 10) -> bool:
         import socket
 
-        if not self.cfg.ip:
-            raise DriverError(
-                f"Cannot wait for SSH: site profile '{self.cfg.site}' has no IP configured "
-                "(network.ip is blank). When using DHCP, discover the guest IP via TrueNAS "
-                "or your DHCP server before attempting SSH."
-            )
+        from ..mac_util import get_active_network_macs
+
+        target_ip = self.cfg.ip
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
             if self.status()["state"] == "absent":
                 raise DriverError(
                     f"VM '{self.cfg.vm_name}' disappeared while waiting for SSH"
                 )
-            try:
-                with socket.create_connection((self.cfg.ip, 22), timeout=5):
-                    log.info("SSH is answering on %s:22", self.cfg.ip)
-                    return True
-            except OSError:
-                time.sleep(poll_sec)
-        log.error("Timed out waiting for SSH on %s after %ds", self.cfg.ip, timeout_sec)
+
+            # If IP is blank (DHCP mode), attempt dynamic discovery from network ARP table
+            if not target_ip:
+                active_macs = get_active_network_macs()
+                discovered = active_macs.get(self.cfg.mac_address.lower())
+                if discovered:
+                    target_ip = discovered
+                    log.info(
+                        "Discovered guest IP %s for MAC %s via network ARP cache.",
+                        target_ip,
+                        self.cfg.mac_address,
+                    )
+
+            if target_ip:
+                try:
+                    with socket.create_connection((target_ip, 22), timeout=5):
+                        log.info("SSH is answering on %s:22", target_ip)
+                        return True
+                except OSError:
+                    pass
+            else:
+                log.info(
+                    "Waiting for VM '%s' (%s) to acquire DHCP lease...",
+                    self.cfg.vm_name,
+                    self.cfg.mac_address,
+                )
+
+            time.sleep(poll_sec)
+
+        if not target_ip:
+            raise DriverError(
+                f"Timed out after {timeout_sec}s: VM '{self.cfg.vm_name}' did not acquire a detectable IP "
+                f"for MAC {self.cfg.mac_address}. If using DHCP, verify your DHCP server has an active lease "
+                f"or configure a static DHCP reservation with network.ip in site-conf/{self.cfg.site}/vm-provisioner.conf."
+            )
+        log.error("Timed out waiting for SSH on %s after %ds", target_ip, timeout_sec)
         return False

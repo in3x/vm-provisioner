@@ -413,6 +413,22 @@ class TestDrivers(unittest.TestCase):
             devices["CDROM"]["attributes"]["path"], "/tank/vms/test-vm/cidata.iso"
         )
 
+    def test_truenas_wait_for_ssh_dynamic_dhcp_discovery(self):
+        self.cfg.ip = ""
+        self.cfg.net_mode = "dhcp"
+        self.cfg.mac_address = "52:54:00:99:88:77"
+        d = TrueNASDriver(self.cfg)
+        with (
+            mock.patch.object(d, "status", return_value={"state": "running"}),
+            mock.patch(
+                "vm_provisioner.mac_util.get_active_network_macs",
+                return_value={"52:54:00:99:88:77": "192.168.1.188"},
+            ),
+            mock.patch("socket.create_connection", return_value=mock.MagicMock()),
+        ):
+            ok = d.wait_for_ssh(timeout_sec=5, poll_sec=1)
+            self.assertTrue(ok)
+
 
 class TestCLI(unittest.TestCase):
     def setUp(self):
