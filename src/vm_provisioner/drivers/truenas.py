@@ -43,7 +43,10 @@ class TrueNASDriver(BaseDriver):
                 f"site-conf/{cfg.site}/api-token is empty; create a TrueNAS API key "
                 "(System > API Keys) and store it there with chmod 600"
             )
-        self._base = cfg.endpoint.rstrip("/") + "/api/v2.0"
+        parsed = urllib.parse.urlparse(cfg.endpoint)
+        scheme = parsed.scheme if parsed.scheme in ("http", "https") else "https"
+        netloc = parsed.netloc or parsed.path.split("/")[0]
+        self._base = f"{scheme}://{netloc}/api/v2.0"
         self._ctx = ssl.create_default_context()
         if not cfg.verify_ssl:
             log.warning(
@@ -80,12 +83,49 @@ class TrueNASDriver(BaseDriver):
                 return json.loads(body) if body else None
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
+            hint = ""
+            if exc.code == 401:
+                hint = (
+                    f"\n    Hint: TrueNAS API token was rejected (HTTP 401 Unauthorized).\n"
+                    f"    Verify site-conf/{self.cfg.site}/api-token contains a valid API key "
+                    f"(System Settings > API Keys)."
+                )
+            elif exc.code == 403:
+                hint = (
+                    f"\n    Hint: TrueNAS user/token lacks permission for {method} {path} (HTTP 403 Forbidden).\n"
+                    f"    Ensure the user has role-based privileges for VM and Dataset management."
+                )
             raise DriverError(
-                f"TrueNAS API {method} {path} -> HTTP {exc.code}: {detail}"
+                f"TrueNAS API {method} {path} -> HTTP {exc.code}: {detail}{hint}"
             ) from exc
         except urllib.error.URLError as exc:
+            reason_str = str(exc.reason)
+            hint = ""
+            if (
+                "CERTIFICATE_VERIFY_FAILED" in reason_str
+                or "self-signed certificate" in reason_str
+            ):
+                hint = (
+                    f"\n    Hint: TrueNAS is using a self-signed or untrusted SSL certificate.\n"
+                    f"    To allow connections to this host, set verify_ssl = false in:\n"
+                    f"        site-conf/{self.cfg.site}/vm-provisioner.conf\n"
+                    f"        [hypervisor]\n"
+                    f"        verify_ssl = false"
+                )
+            elif "Name or service not known" in reason_str or "gaierror" in reason_str:
+                hint = (
+                    f"\n    Hint: Could not resolve hostname in '{self.cfg.endpoint}'.\n"
+                    f"    If using an mDNS or local domain (.local), try using TrueNAS's static IP:\n"
+                    f"        [hypervisor]\n"
+                    f'        endpoint = "https://<truenas-ip>"'
+                )
+            elif "Connection refused" in reason_str:
+                hint = (
+                    f"\n    Hint: Connection refused to '{self.cfg.endpoint}'.\n"
+                    f"    Verify TrueNAS web service is running and accessible on this port."
+                )
             raise DriverError(
-                f"TrueNAS API {method} {path} unreachable: {exc.reason}"
+                f"TrueNAS API {method} {path} unreachable: {exc.reason}{hint}"
             ) from exc
 
     def _dataset_exists(self, name: str) -> bool:
