@@ -402,7 +402,7 @@ class TestDrivers(unittest.TestCase):
     def test_vm_payload_uses_mac_and_zvol(self):
         d = TrueNASDriver(self.cfg)
         payload = d._vm_payload("/tank/vms/test-vm/cidata.iso")
-        self.assertEqual(payload["name"], "test-vm")
+        self.assertEqual(payload["name"], "test_vm")
         self.assertEqual(payload["vcpus"], 2)
         devices = {dev["dtype"]: dev for dev in payload["devices"]}
         self.assertEqual(

@@ -136,6 +136,10 @@ class TrueNASDriver(BaseDriver):
         except DriverError:
             return False
 
+    def _safe_vm_name(self) -> str:
+        """TrueNAS SCALE requires alphanumeric + underscore for VM names (no hyphens)."""
+        return self.cfg.vm_name.replace("-", "_")
+
     def _zvol_path(self) -> str:
         return f"{self.cfg.pool}/{self.cfg.dataset}/{self.cfg.vm_name}"
 
@@ -146,10 +150,10 @@ class TrueNASDriver(BaseDriver):
             if isinstance(devices, list):
                 target = mac.lower()
                 for dev in devices:
-                    if (
-                        dev.get("dtype") == "NIC"
-                        and dev.get("attributes", {}).get("mac", "").lower() == target
-                    ):
+                    # check both top-level dtype (legacy) and attributes.dtype (TrueNAS 24/25+)
+                    attrs = dev.get("attributes", {})
+                    dev_dtype = dev.get("dtype") or attrs.get("dtype")
+                    if dev_dtype == "NIC" and attrs.get("mac", "").lower() == target:
                         vm_id = dev.get("vm")
                         return f"TrueNAS VM ID {vm_id}"
         except (DriverError, urllib.error.URLError, TimeoutError) as exc:
@@ -158,7 +162,7 @@ class TrueNASDriver(BaseDriver):
 
     def _vm_payload(self, iso_path: str) -> dict:
         return {
-            "name": self.cfg.vm_name,
+            "name": self._safe_vm_name(),
             "vcpus": self.cfg.vcpus,
             "memory": self.cfg.memory_mb,
             "bootloader": "UEFI",
@@ -188,50 +192,42 @@ class TrueNASDriver(BaseDriver):
         return f"ssh root@{host} 'dd of=/dev/zvol/{zvol} bs=4M status=progress conv=fsync' < {image}"
 
     def upload_file(self, local_path: Path, remote_dest: str) -> None:
-        """Upload a file (e.g. cidata.iso) to TrueNAS SCALE via REST API multipart upload."""
+        """Upload a file (e.g. cidata.iso) to TrueNAS SCALE via filesystem/put multipart upload."""
         import uuid
 
         boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
-        data_payload = json.dumps(
-            {"method": "filesystem.put", "params": [remote_dest, {"mode": 420}]}
-        )
+        data_payload = json.dumps({"path": remote_dest})
         file_bytes = local_path.read_bytes()
 
         body = bytearray()
-        body.extend(f"--{boundary}\r\n".encode())
-        body.extend(b'Content-Disposition: form-data; name="data"\r\n\r\n')
-        body.extend(data_payload.encode())
-        body.extend(b"\r\n")
-
-        body.extend(f"--{boundary}\r\n".encode())
         body.extend(
-            f'Content-Disposition: form-data; name="file"; filename="{local_path.name}"\r\n'.encode()
+            f'--{boundary}\r\nContent-Disposition: form-data; name="data"\r\n\r\n{data_payload}\r\n'.encode()
         )
-        body.extend(b"Content-Type: application/octet-stream\r\n\r\n")
+        body.extend(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{local_path.name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
+        )
         body.extend(file_bytes)
-        body.extend(b"\r\n")
-        body.extend(f"--{boundary}--\r\n".encode())
+        body.extend(f"\r\n--{boundary}--\r\n".encode())
 
         headers = {
             "Authorization": f"Bearer {self.cfg.api_token}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Content-Length": str(len(body)),
         }
-        url = f"{self._base}/core/upload"
+        url = f"{self._base}/filesystem/put"
         req = urllib.request.Request(
             url, data=bytes(body), headers=headers, method="POST"
         )
         try:
             with urllib.request.urlopen(
                 req, timeout=self.cfg.timeout_sec, context=self._ctx
-            ) as resp:
-                resp_text = resp.read().decode("utf-8")
-                log.info("Upload response for %s: %s", remote_dest, resp_text[:200])
+            ):
+                log.info("Uploaded %s to TrueNAS (%s)", local_path.name, remote_dest)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
             log.warning(
-                "TrueNAS core/upload -> HTTP %d: %s. "
-                "If core/upload is restricted, transfer %s to %s manually (e.g. scp).",
+                "TrueNAS filesystem/put upload failed -> HTTP %d: %s. "
+                "If upload is restricted, transfer %s to %s manually (e.g. scp).",
                 exc.code,
                 detail,
                 local_path,
@@ -239,7 +235,7 @@ class TrueNASDriver(BaseDriver):
             )
         except urllib.error.URLError as exc:
             log.warning(
-                "Could not reach TrueNAS core/upload: %s. "
+                "Could not reach TrueNAS filesystem/put: %s. "
                 "Ensure %s is available at %s on TrueNAS.",
                 exc.reason,
                 local_path,
@@ -268,14 +264,9 @@ class TrueNASDriver(BaseDriver):
             )
             log.info("Created zvol %s (%d GiB)", zvol, cfg.disk_gb)
 
-        # NOTE: streaming a multi-GB raw image into a zvol via REST is done
-        # out-of-band (e.g. `curl -T image.raw` to the WebDAV/share endpoint
-        # or `zfs send | ssh`). Here we record the intent and verify the
-        # image locally; the operator streams it before boot. The image path
-        # passed in is the SHA256-verified cache copy.
         stream_cmd = self.image_stream_command(image)
         log.info(
-            "Base image %s (sha256 verified) must be streamed into /dev/zvol/%s "
+            "Base image %s (verified) must be streamed into /dev/zvol/%s "
             "before first boot. Example command:\n    %s",
             image,
             zvol,
@@ -287,10 +278,53 @@ class TrueNASDriver(BaseDriver):
         log.info("Uploading %s to %s on TrueNAS...", cidata_iso, iso_dest)
         self.upload_file(cidata_iso, iso_dest)
 
-        result = self._request("POST", "vm", self._vm_payload(iso_dest))
-        self._request("POST", f"vm/id/{result['id']}/start")
-        log.info("Started VM '%s' (id=%s)", cfg.vm_name, result.get("id"))
-        return {"id": result.get("id"), "name": cfg.vm_name, "state": "running"}
+        # 1. Create VM object (TrueNAS SCALE 24/25 accepts alphanumeric + underscore)
+        safe_name = self._safe_vm_name()
+        vm_dict = {
+            "name": safe_name,
+            "vcpus": cfg.vcpus,
+            "memory": cfg.memory_mb,
+            "bootloader": "UEFI",
+        }
+        result = self._request("POST", "vm", vm_dict)
+        vm_id = result["id"]
+
+        # 2. Attach virtual hardware devices (NIC, DISK, CDROM)
+        devices = [
+            {
+                "vm": vm_id,
+                "attributes": {
+                    "dtype": "NIC",
+                    "type": "VIRTIO",
+                    "mac": cfg.mac_address,
+                },
+            },
+            {
+                "vm": vm_id,
+                "attributes": {
+                    "dtype": "DISK",
+                    "type": "VIRTIO",
+                    "path": f"/dev/zvol/{zvol}",
+                },
+            },
+            {
+                "vm": vm_id,
+                "attributes": {
+                    "dtype": "CDROM",
+                    "path": iso_dest,
+                },
+            },
+        ]
+        for dev in devices:
+            self._request("POST", "vm/device", dev)
+            log.debug("Attached %s device to VM %s", dev["attributes"]["dtype"], vm_id)
+
+        # 3. Boot VM
+        self._request("POST", f"vm/id/{vm_id}/start")
+        log.info(
+            "Started VM '%s' (TrueNAS name=%s, id=%s)", cfg.vm_name, safe_name, vm_id
+        )
+        return {"id": vm_id, "name": cfg.vm_name, "state": "running"}
 
     def destroy_vm(self) -> None:
         st = self.status()
@@ -310,12 +344,15 @@ class TrueNASDriver(BaseDriver):
             vms = self._request("GET", "vm")
         except DriverError as exc:
             raise DriverError(f"Cannot query VM list: {exc}") from exc
+        safe_name = self._safe_vm_name()
         for vm in vms if isinstance(vms, list) else []:
-            if vm.get("name") == self.cfg.vm_name:
+            if vm.get("name") in (self.cfg.vm_name, safe_name):
                 return {
-                    "state": "running"
-                    if vm.get("status", {}).get("state") == "RUNNING"
-                    else "stopped",
+                    "state": (
+                        "running"
+                        if vm.get("status", {}).get("state") == "RUNNING"
+                        else "stopped"
+                    ),
                     "id": vm.get("id"),
                     "name": vm.get("name"),
                 }
