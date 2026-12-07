@@ -375,18 +375,22 @@ class TestDrivers(unittest.TestCase):
                 d.create_vm(Path("/tmp/cidata.iso"), Path("/tmp/img.raw"))
 
     def test_truenas_http_error_wrapped(self):
+        import io
+
         d = TrueNASDriver(self.cfg)
+        fp = io.BytesIO(b'{"msg": "bad token"}')
         err = urllib.error.HTTPError(
             "https://x/api",
             401,
             "Unauthorized",
             {},
-            mock.MagicMock(read=lambda: b'{"msg": "bad token"}'),
+            fp,
         )
         with mock.patch("urllib.request.urlopen", side_effect=err):
             with self.assertRaises(DriverError) as cm:
                 d.status()
             self.assertIn("HTTP 401", str(cm.exception))
+        err.close()
 
     def test_vm_payload_uses_mac_and_zvol(self):
         d = TrueNASDriver(self.cfg)
