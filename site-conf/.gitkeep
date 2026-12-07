@@ -1,0 +1,3 @@
+# Concrete site profiles live in site-conf/<site>/ and are ignored by jj/git
+# (they may contain secrets such as api-token). Create one with:
+#   admin/site-profile.sh <site>

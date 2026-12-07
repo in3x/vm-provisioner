@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+
+# Concrete site profiles may contain non-secret site values plus secrets
+# (e.g. api-token); keep them out of version control.
+site-conf/*/
+!site-conf/.gitkeep
+
+# Build artifacts
+dist/
+*.pyz
