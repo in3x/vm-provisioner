@@ -9,3 +9,8 @@ site-conf/*/
 # Build artifacts
 dist/
 *.pyz
+
+# Editor/agent links into zed-standards; required locally, never committed.
+.agents/
+AGENTS.md
+.zed/
