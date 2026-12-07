@@ -4,7 +4,8 @@
 # CROSS-HYPERVISOR RULE: interfaces are matched by MAC address, never by
 # kernel interface name (enp0s3 vs eth0 differ across TrueNAS SCALE, XCP-ng,
 # and libvirt/KVM). The MAC comes from site-conf/<site>/ vm.mac_address.
-# Placeholders: {mac_address}, {mode}, {ip}, {cidr}, {gateway}, {dns}
+# Placeholders (Python str.format names): mac_address, mode, ip, cidr,
+# gateway, dns, mode_block.
 # ==============================================================================
 
 network:

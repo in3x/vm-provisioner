@@ -2,8 +2,8 @@
 # ==============================================================================
 # vm-provisioner NoCloud user-data template (90% guest-portable layer)
 # Rendered by src/vm_provisioner/cloud_init.py from site-conf/<site>/ values.
-# Placeholders use Python str.format style: {hostname}, {ssh_keys},
-# {packages}, {users}, {mounts}, {disable_password_auth}, {enable_firewall}.
+# Placeholders (Python str.format names): hostname, ssh_keys, packages,
+# ssh_pwauth, mounts, firewall_cmds, hardening_cmds.
 # ==============================================================================
 
 hostname: {hostname}

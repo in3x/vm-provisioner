@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""NoCloud Cloud-Init template renderer and cidata.iso builder.
+
+Renders cloud-init/*.tpl from a SiteConfig and packs the result into a
+NoCloud seed ISO (volume label ``cidata``) using xorriso or genisoimage.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from .config import SiteConfig
+
+log = logging.getLogger(__name__)
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _default_template_dir() -> Path:
+    """cloud-init/ next to site-conf/ in the source tree, else ./cloud-init."""
+    candidate = SCRIPT_DIR.parent.parent / "cloud-init"
+    if candidate.is_dir():
+        return candidate
+    return Path.cwd() / "cloud-init"
+
+
+REPO_ROOT = _default_template_dir().parent
+TEMPLATE_DIR = _default_template_dir()
+
+DEFAULT_PACKAGES = [
+    "borgbackup",
+    "python3",
+    "openssh-server",
+    "nfs-common",
+]
+
+
+def _find_iso_tool() -> str:
+    """Return the first available ISO builder, with an install hint if none."""
+    for tool in ("xorriso", "genisoimage"):
+        path = shutil.which(tool)
+        if path:
+            return path
+    raise RuntimeError(
+        "Neither 'xorriso' nor 'genisoimage' found; NoCloud cidata.iso cannot be "
+        "built. Install one with: sudo apt-get install -y xorriso"
+    )
+
+
+def _yaml_list(items: list[str], indent: int) -> str:
+    pad = " " * indent
+    return "\n".join(f"{pad}- {item}" for item in items)
+
+
+def render_network_config(cfg: SiteConfig, template: str) -> str:
+    if cfg.net_mode == "static":
+        mode_block = (
+            f"      dhcp4: false\n"
+            f"      addresses: [{cfg.ip}/{cfg.cidr}]\n"
+            f"      routes:\n"
+            f"        - to: default\n"
+            f"          via: {cfg.gateway}\n"
+            f"      nameservers:\n"
+            f"        addresses: [{', '.join(cfg.dns)}]"
+        )
+    else:
+        mode_block = (
+            "      dhcp4: true\n"
+            + (
+                f"      nameservers:\n        addresses: [{', '.join(cfg.dns)}]"
+                if cfg.dns
+                else ""
+            )
+        ).rstrip()
+    return template.format(
+        mac_address=cfg.mac_address,
+        mode=cfg.net_mode,
+        ip=cfg.ip,
+        cidr=cfg.cidr,
+        gateway=cfg.gateway,
+        dns=", ".join(cfg.dns),
+        mode_block=mode_block,
+    )
+
+
+def render_user_data(cfg: SiteConfig, template: str) -> str:
+    packages = _yaml_list(DEFAULT_PACKAGES, 0)
+    ssh_keys = _yaml_list(cfg.ssh_keys, 6) if cfg.ssh_keys else "      []"
+
+    if cfg.mounts:
+        mount_lines = []
+        for m in cfg.mounts:
+            src = m.get("source", "")
+            tgt = m.get("target", "")
+            fstype = m.get("fstype", "nfs")
+            opts = m.get("options", "defaults,_netdev")
+            mount_lines.append(f"      - [{src}, {tgt}, {fstype}, {opts}]")
+        mounts = "\n".join(mount_lines)
+    else:
+        mounts = "  []"
+
+    firewall_cmds = []
+    if cfg.enable_firewall:
+        firewall_cmds.append("  - ufw allow OpenSSH")
+        firewall_cmds.append("  - ufw --force enable")
+    hardening_cmds = []
+    if cfg.disable_password_auth:
+        hardening_cmds.append(
+            "  - sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' "
+            "/etc/ssh/sshd_config"
+        )
+        hardening_cmds.append("  - systemctl restart ssh")
+
+    return template.format(
+        hostname=cfg.hostname,
+        packages=packages,
+        ssh_keys=ssh_keys,
+        ssh_pwauth="true" if not cfg.disable_password_auth else "false",
+        mounts=mounts,
+        firewall_cmds="\n".join(firewall_cmds),
+        hardening_cmds="\n".join(hardening_cmds),
+    )
+
+
+def render_meta_data(cfg: SiteConfig, template: str) -> str:
+    return template.format(instance_id=cfg.instance_id, hostname=cfg.hostname)
+
+
+def render_all(cfg: SiteConfig, template_dir: Path = TEMPLATE_DIR) -> dict[str, str]:
+    """Render all three NoCloud seed files; returns {filename: content}."""
+    user_tpl = (template_dir / "user-data.tpl").read_text(encoding="utf-8")
+    meta_tpl = (template_dir / "meta-data.tpl").read_text(encoding="utf-8")
+    net_tpl = (template_dir / "network-config.tpl").read_text(encoding="utf-8")
+    return {
+        "user-data": render_user_data(cfg, user_tpl),
+        "meta-data": render_meta_data(cfg, meta_tpl),
+        "network-config": render_network_config(cfg, net_tpl),
+    }
+
+
+def build_cidata_iso(
+    cfg: SiteConfig, output: Path, template_dir: Path = TEMPLATE_DIR
+) -> Path:
+    """Render templates and build the NoCloud cidata.iso at ``output``."""
+    files = render_all(cfg, template_dir)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tool = _find_iso_tool()
+    with tempfile.TemporaryDirectory(prefix="vm-provisioner-nocloud-") as tmp:
+        seed = Path(tmp)
+        for name, content in files.items():
+            (seed / name).write_text(content, encoding="utf-8")
+        if tool.endswith("xorriso"):
+            cmd = [
+                tool,
+                "-as",
+                "genisoimage",
+                "-output",
+                str(output),
+                "-volid",
+                "cidata",
+                "-joliet",
+                "-rock",
+                str(seed),
+            ]
+        else:  # genisoimage
+            cmd = [
+                tool,
+                "-output",
+                str(output),
+                "-volid",
+                "cidata",
+                "-joliet",
+                "-rock",
+                str(seed),
+            ]
+        log.info("Building cidata.iso: %s", " ".join(cmd))
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    if not output.is_file() or output.stat().st_size == 0:
+        raise RuntimeError(f"cidata.iso build produced no output at {output}")
+    log.info(
+        "Built %s (%d bytes, sha256=%s)",
+        output,
+        output.stat().st_size,
+        hashlib.sha256(output.read_bytes()).hexdigest()[:16],
+    )
+    return output

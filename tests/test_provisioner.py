@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Stdlib unittest suite for vm-provisioner Phase 2.
+
+Covers: deterministic site resolution, config loading/validation, cloud-init
+template rendering, NoCloud ISO building (skipped if no xorriso/genisoimage),
+image cache SHA256 verification, and driver wiring (mocked TrueNAS API).
+
+Run: python3 -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from vm_provisioner.base_driver import DriverError, get_driver
+from vm_provisioner.cloud_init import (
+    build_cidata_iso,
+    render_all,
+    render_network_config,
+)
+from vm_provisioner.config import SiteConfig, load_site_config
+from vm_provisioner.drivers.truenas import TrueNASDriver
+from vm_provisioner.drivers.xcpng import XCPngDriver
+from vm_provisioner.image_cache import cached_image_path, fetch_image, sha256_file
+from vm_provisioner.site_resolver import list_sites, resolve_site, site_path
+
+
+def make_site_dir(root: Path, site: str = "test-vm", **overrides) -> Path:
+    """Create a minimal valid site-conf/<site>/ profile under a temp root."""
+    d = root / "site-conf" / site
+    d.mkdir(parents=True, exist_ok=True)
+    values = {
+        "driver": "truenas",
+        "endpoint": "https://truenas.test.lan",
+        "token": "test-token-123",
+        "image_sha256": "a" * 64,
+    }
+    values.update(overrides)
+    (d / "api-token").write_text(values["token"] + "\n", encoding="utf-8")
+    (d / "api-token").chmod(0o600)
+    (d / "vm-provisioner.conf").write_text(
+        f"""
+driver = "{values["driver"]}"
+
+[hypervisor]
+endpoint = "{values["endpoint"]}"
+verify_ssl = true
+timeout_sec = 30
+
+[storage]
+pool = "tank"
+dataset = "vms"
+
+[image]
+url = "https://example.test/debian.raw"
+sha256 = "{values["image_sha256"]}"
+
+[vm]
+name = "test-vm"
+vcpus = 2
+memory_mb = 4096
+disk_gb = 64
+mac_address = "02:11:22:33:44:55"
+
+[network]
+mode = "static"
+ip = "10.0.0.50"
+cidr = "24"
+gateway = "10.0.0.1"
+dns = ["10.0.0.1", "1.1.1.1"]
+
+[ssh]
+authorized_keys = ["ssh-ed25519 AAAAC3NzaC test@example"]
+
+[mounts]
+entries = [
+  {{ source = "10.0.0.1:/backups", target = "/var/backups/borg-repo", fstype = "nfs" }},
+]
+
+[hardening]
+disable_password_auth = true
+enable_firewall = true
+""",
+        encoding="utf-8",
+    )
+    return d
+
+
+def load_cfg(site_dir: Path, site: str = "test-vm") -> SiteConfig:
+    return load_site_config(site_dir, site)
+
+
+class TestSiteResolver(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vmp-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        make_site_dir(self.tmp, "alpha")
+        make_site_dir(self.tmp, "beta")
+
+    def test_cli_site_used_directly(self):
+        self.assertEqual(resolve_site("beta", self.tmp), "beta")
+
+    def test_missing_cli_site_exits(self):
+        with self.assertRaises(SystemExit) as cm:
+            resolve_site("nope", self.tmp)
+        self.assertEqual(cm.exception.code, 1)
+
+    def test_invalid_site_id_rejected(self):
+        with self.assertRaises(SystemExit):
+            resolve_site("../etc", self.tmp)
+
+    def test_list_sites_sorted(self):
+        self.assertEqual(list_sites(self.tmp), ["alpha", "beta"])
+
+    def test_non_interactive_without_arg_exits(self):
+        with mock.patch("sys.stdin") as fake_stdin:
+            fake_stdin.isatty.return_value = False
+            with self.assertRaises(SystemExit) as cm:
+                resolve_site(None, self.tmp)
+            self.assertEqual(cm.exception.code, 1)
+
+    def test_interactive_menu_picks_site(self):
+        with (
+            mock.patch("sys.stdin") as fake_stdin,
+            mock.patch("builtins.input", return_value="2"),
+        ):
+            fake_stdin.isatty.return_value = True
+            self.assertEqual(resolve_site(None, self.tmp), "beta")
+
+    def test_site_path_validates(self):
+        p = site_path("alpha", self.tmp)
+        self.assertTrue(p.is_dir())
+        with self.assertRaises(SystemExit):
+            site_path("ghost", self.tmp)
+
+
+class TestConfig(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vmp-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.site_dir = make_site_dir(self.tmp)
+
+    def test_load_valid_profile(self):
+        cfg = load_cfg(self.site_dir)
+        self.assertEqual(cfg.driver, "truenas")
+        self.assertEqual(cfg.mac_address, "02:11:22:33:44:55")
+        self.assertEqual(cfg.api_token, "test-token-123")
+        self.assertEqual(cfg.dns, ["10.0.0.1", "1.1.1.1"])
+        self.assertEqual(len(cfg.mounts), 1)
+        self.assertEqual(cfg.mounts[0]["target"], "/var/backups/borg-repo")
+        self.assertEqual(cfg.instance_id, "vm-provisioner-test-vm-test-vm")
+
+    def test_missing_token_fails_validation(self):
+        (self.site_dir / "api-token").write_text("", encoding="utf-8")
+        with self.assertRaises(ValueError, msg="empty api-token should fail"):
+            load_cfg(self.site_dir)
+
+    def test_bad_sha256_fails(self):
+        make_site_dir(self.tmp, "bad-sha", image_sha256="xyz")
+        with self.assertRaises(ValueError):
+            load_cfg(self.tmp / "site-conf" / "bad-sha", "bad-sha")
+
+    def test_static_mode_requires_ip_and_gateway(self):
+        cfg_dir = make_site_dir(self.tmp, "no-net")
+        text = (cfg_dir / "vm-provisioner.conf").read_text()
+        (cfg_dir / "vm-provisioner.conf").write_text(
+            text.replace('ip = "10.0.0.50"', 'ip = ""').replace(
+                'gateway = "10.0.0.1"', 'gateway = ""'
+            )
+        )
+        with self.assertRaises(ValueError):
+            load_cfg(cfg_dir, "no-net")
+
+    def test_missing_conf_file(self):
+        empty = self.tmp / "site-conf" / "empty"
+        empty.mkdir(parents=True)
+        with self.assertRaises(FileNotFoundError):
+            load_site_config(empty, "empty")
+
+
+class TestCloudInitRendering(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vmp-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cfg = load_cfg(make_site_dir(self.tmp))
+
+    def test_render_all_has_three_files(self):
+        files = render_all(self.cfg)
+        self.assertEqual(set(files), {"user-data", "meta-data", "network-config"})
+        self.assertTrue(files["user-data"].startswith("#cloud-config"))
+
+    def test_network_config_matches_on_mac_not_ifname(self):
+        tpl = (REPO_ROOT / "cloud-init" / "network-config.tpl").read_text()
+        # Strip comment lines before asserting on the rendered YAML body.
+        body = "\n".join(
+            line
+            for line in render_network_config(self.cfg, tpl).splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        self.assertIn('macaddress: "02:11:22:33:44:55"', body)
+        self.assertIn("match:", body)
+        self.assertNotIn("enp0s3", body)
+        self.assertNotIn("eth0:", body.split("set-name:")[0])  # eth0 only as set-name
+        self.assertIn("10.0.0.50/24", body)
+        self.assertIn("via: 10.0.0.1", body)
+
+    def test_user_data_contains_packages_keys_mounts(self):
+        files = render_all(self.cfg)
+        ud = files["user-data"]
+        for pkg in ("borgbackup", "openssh-server", "nfs-common"):
+            self.assertIn(pkg, ud)
+        self.assertIn("ssh-ed25519 AAAAC3NzaC test@example", ud)
+        self.assertIn("/var/backups/borg-repo", ud)
+        self.assertIn("PasswordAuthentication no", ud)
+        self.assertIn("pwauth: false", ud)
+
+    def test_meta_data(self):
+        files = render_all(self.cfg)
+        self.assertIn("instance-id: vm-provisioner-test-vm-test-vm", files["meta-data"])
+        self.assertIn("local-hostname: test-vm", files["meta-data"])
+
+    def test_dhcp_mode_render(self):
+        cfg = load_cfg(make_site_dir(self.tmp, "dhcp-vm"))
+        text = (
+            (cfg.path / "vm-provisioner.conf")
+            .read_text()
+            .replace('mode = "static"', 'mode = "dhcp"')
+        )
+        (cfg.path / "vm-provisioner.conf").write_text(text)
+        cfg = load_cfg(cfg.path, "dhcp-vm")
+        net = render_network_config(
+            cfg, (REPO_ROOT / "cloud-init" / "network-config.tpl").read_text()
+        )
+        self.assertIn("dhcp4: true", net)
+
+
+class TestCidataIso(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vmp-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cfg = load_cfg(make_site_dir(self.tmp))
+        self.have_tool = shutil.which("xorriso") or shutil.which("genisoimage")
+
+    def test_build_iso_when_tool_present(self):
+        if not self.have_tool:
+            self.skipTest("xorriso/genisoimage not installed")
+        out = build_cidata_iso(self.cfg, self.tmp / "out" / "cidata.iso")
+        self.assertTrue(out.is_file() and out.stat().st_size > 0)
+
+    def test_missing_tool_raises_clear_hint(self):
+        if self.have_tool:
+            self.skipTest("ISO tool present; hint path not exercisable")
+        with mock.patch("vm_provisioner.cloud_init.shutil.which", return_value=None):
+            with self.assertRaises(RuntimeError) as cm:
+                build_cidata_iso(self.cfg, self.tmp / "cidata.iso")
+            self.assertIn("sudo apt-get install -y xorriso", str(cm.exception))
+
+
+class TestImageCache(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vmp-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.payload = b"fake-cloud-image-bytes" * 100
+        self.digest = hashlib.sha256(self.payload).hexdigest()
+
+    def _serve(self, url_payload: bytes):
+        """Mock urlopen returning a file-like object yielding the payload."""
+        import io
+
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = io.BytesIO(url_payload)
+        resp.__exit__.return_value = False
+        return mock.patch("urllib.request.urlopen", return_value=resp)
+
+    def test_download_and_verify(self):
+        with self._serve(self.payload):
+            path = fetch_image(
+                "https://x.test/img.raw", self.digest, cache_dir=self.tmp
+            )
+        self.assertEqual(sha256_file(path), self.digest)
+        self.assertEqual(path.name, "img.raw")
+
+    def test_checksum_mismatch_rejected(self):
+        with (
+            self._serve(self.payload),
+            self.assertRaises(ValueError, msg="bad sha256 must fail"),
+        ):
+            fetch_image("https://x.test/img.raw", "b" * 64, cache_dir=self.tmp)
+        self.assertFalse(cached_image_path("https://x.test/img.raw", self.tmp).exists())
+
+    def test_cache_reuse(self):
+        with self._serve(self.payload):
+            fetch_image("https://x.test/img.raw", self.digest, cache_dir=self.tmp)
+        # Second call must not hit the network
+        with mock.patch(
+            "urllib.request.urlopen", side_effect=AssertionError("network used")
+        ):
+            path = fetch_image(
+                "https://x.test/img.raw", self.digest, cache_dir=self.tmp
+            )
+        self.assertTrue(path.is_file())
+
+    def test_download_error_wrapped(self):
+        with (
+            mock.patch(
+                "urllib.request.urlopen", side_effect=urllib.error.URLError("down")
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            fetch_image("https://x.test/img.raw", self.digest, cache_dir=self.tmp)
+
+
+class TestDrivers(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vmp-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cfg = load_cfg(make_site_dir(self.tmp))
+
+    def test_get_driver_truenas(self):
+        d = get_driver(self.cfg)
+        self.assertIsInstance(d, TrueNASDriver)
+        self.assertEqual(d.name, "truenas")
+
+    def test_get_driver_xcpng_stub(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-vm", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-vm")
+        d = get_driver(cfg)
+        self.assertIsInstance(d, XCPngDriver)
+        with self.assertRaises(DriverError) as cm:
+            d.status()
+        self.assertIn("stub", str(cm.exception))
+
+    def test_unknown_driver(self):
+        cfg_dir = make_site_dir(self.tmp, "weird", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "weird")
+        # validation allows only truenas|xcpng; force an unknown driver here
+        cfg.driver = "hyperv"
+        with self.assertRaises(DriverError):
+            get_driver(cfg)
+
+    def test_truenas_requires_token(self):
+        self.cfg.api_token = ""
+        with self.assertRaises(DriverError):
+            TrueNASDriver(self.cfg)
+
+    def test_truenas_status_absent_and_running(self):
+        d = TrueNASDriver(self.cfg)
+        with mock.patch.object(d, "_request") as req:
+            req.return_value = []  # no VMs
+            self.assertEqual(d.status(), {"state": "absent"})
+            req.return_value = [
+                {"id": 7, "name": "test-vm", "status": {"state": "RUNNING"}}
+            ]
+            st = d.status()
+            self.assertEqual(st["state"], "running")
+            self.assertEqual(st["id"], 7)
+
+    def test_truenas_create_conflict(self):
+        d = TrueNASDriver(self.cfg)
+        with mock.patch.object(d, "_request") as req:
+            req.return_value = [
+                {"id": 7, "name": "test-vm", "status": {"state": "RUNNING"}}
+            ]
+            with self.assertRaises(DriverError, msg="existing VM must block create"):
+                d.create_vm(Path("/tmp/cidata.iso"), Path("/tmp/img.raw"))
+
+    def test_truenas_http_error_wrapped(self):
+        d = TrueNASDriver(self.cfg)
+        err = urllib.error.HTTPError(
+            "https://x/api",
+            401,
+            "Unauthorized",
+            {},
+            mock.MagicMock(read=lambda: b'{"msg": "bad token"}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(DriverError) as cm:
+                d.status()
+            self.assertIn("HTTP 401", str(cm.exception))
+
+    def test_vm_payload_uses_mac_and_zvol(self):
+        d = TrueNASDriver(self.cfg)
+        payload = d._vm_payload("/tank/vms/test-vm/cidata.iso")
+        self.assertEqual(payload["name"], "test-vm")
+        self.assertEqual(payload["vcpus"], 2)
+        devices = {dev["dtype"]: dev for dev in payload["devices"]}
+        self.assertEqual(
+            devices["DISK"]["attributes"]["path"], "/dev/zvol/tank/vms/test-vm"
+        )
+        self.assertEqual(devices["NIC"]["attributes"]["mac"], "02:11:22:33:44:55")
+        self.assertEqual(
+            devices["CDROM"]["attributes"]["path"], "/tank/vms/test-vm/cidata.iso"
+        )
+
+
+class TestCLI(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vmp-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        make_site_dir(self.tmp, "cli-vm")
+        import vm_provisioner.__main__ as m
+
+        self.m = m
+
+    def _run(self, argv):
+        """Run the CLI with site resolution rooted at the temp repo."""
+        with (
+            mock.patch(
+                "vm_provisioner.__main__.resolve_site",
+                side_effect=lambda s=None: resolve_site(s, self.tmp),
+            ),
+            mock.patch(
+                "vm_provisioner.__main__.site_path",
+                side_effect=lambda s: site_path(s, self.tmp),
+            ),
+        ):
+            return self.m.main(argv)
+
+    def test_validate_site_ok(self):
+        rc = self._run(["validate-site", "cli-vm"])
+        self.assertEqual(rc, 0)
+
+    def test_render_iso_render_only(self):
+        rc = self._run(["render-iso", "cli-vm", "--render-only"])
+        self.assertEqual(rc, 0)
+
+    def test_status_with_mocked_driver(self):
+        with (
+            mock.patch("vm_provisioner.__main__.get_driver") as gd,
+            mock.patch(
+                "vm_provisioner.__main__.resolve_site",
+                side_effect=lambda s=None: resolve_site(s, self.tmp),
+            ),
+            mock.patch(
+                "vm_provisioner.__main__.site_path",
+                side_effect=lambda s: site_path(s, self.tmp),
+            ),
+        ):
+            gd.return_value.status.return_value = {"state": "running", "id": 1}
+            rc = self.m.main(["status", "cli-vm"])
+        self.assertEqual(rc, 0)
+
+    def test_bad_site_returns_1(self):
+        with self.assertRaises(SystemExit):
+            self._run(["validate-site", "ghost"])
+
+
+if __name__ == "__main__":
+    unittest.main()

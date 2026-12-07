@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""vm-provisioner CLI: create, destroy, status, render-iso, validate-site.
+
+Usage:
+  python3 -m vm_provisioner <command> [SITE] [options]
+
+Commands:
+  create         Build cidata.iso, fetch+verify image, create & boot the VM
+  destroy        Stop and remove the VM
+  status         Show VM state on the hypervisor
+  render-iso     Render cloud-init templates and build cidata.iso only
+  validate-site  Load and validate site-conf/<SITE> without touching anything
+
+SITE is resolved deterministically: pass it as an argument, or pick from the
+interactive menu (site-conf-pattern; no env vars, no hostname guessing).
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+from . import __version__
+from .base_driver import DriverError, get_driver
+from .cloud_init import build_cidata_iso, render_all
+from .config import load_site_config
+from .image_cache import fetch_image
+from .site_resolver import resolve_site, site_path
+
+log = logging.getLogger("vm_provisioner")
+
+
+def _load(args: argparse.Namespace) -> tuple[str, object]:
+    site = resolve_site(args.site)
+    cfg = load_site_config(site_path(site), site)
+    log.info(
+        "Active site profile: %s (driver=%s, vm=%s)", site, cfg.driver, cfg.vm_name
+    )
+    return site, cfg
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    _site, cfg = _load(args)
+    out_dir = Path(args.output_dir) if args.output_dir else cfg.path / "artifacts"
+    iso = build_cidata_iso(cfg, out_dir / "cidata.iso")
+    image = fetch_image(cfg.image_url, cfg.image_sha256)
+    driver = get_driver(cfg)
+    result = driver.create_vm(iso, image)
+    print(f"[+] VM created: {result}")
+    if args.wait:
+        ok = driver.wait_for_ssh(timeout_sec=args.ssh_timeout)
+        if not ok:
+            print(
+                f"[-] SSH did not come up within {args.ssh_timeout}s", file=sys.stderr
+            )
+            return 1
+        print(f"[+] SSH is up on {cfg.ip}:22")
+    return 0
+
+
+def cmd_destroy(args: argparse.Namespace) -> int:
+    _, cfg = _load(args)
+    get_driver(cfg).destroy_vm()
+    print(f"[+] VM '{cfg.vm_name}' destroyed")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    _, cfg = _load(args)
+    st = get_driver(cfg).status()
+    print(f"VM '{cfg.vm_name}' @ {cfg.endpoint}: {st}")
+    return 0 if st["state"] == "running" else 2
+
+
+def cmd_render_iso(args: argparse.Namespace) -> int:
+    _, cfg = _load(args)
+    out = Path(args.output) if args.output else cfg.path / "artifacts" / "cidata.iso"
+    if args.render_only:
+        files = render_all(cfg)
+        for name, content in files.items():
+            print(f"===== {name} =====")
+            print(content)
+        return 0
+    iso = build_cidata_iso(cfg, out)
+    print(f"[+] Wrote {iso} ({iso.stat().st_size} bytes)")
+    return 0
+
+
+def cmd_validate_site(args: argparse.Namespace) -> int:
+    site = resolve_site(args.site)
+    cfg = load_site_config(site_path(site), site)
+    print(f"[+] site-conf/{site} is valid:")
+    print(f"    driver={cfg.driver} endpoint={cfg.endpoint}")
+    print(
+        f"    vm={cfg.vm_name} vcpus={cfg.vcpus} memory_mb={cfg.memory_mb} "
+        f"disk_gb={cfg.disk_gb} mac={cfg.mac_address}"
+    )
+    print(f"    image={cfg.image_url}")
+    print(
+        f"    network mode={cfg.net_mode} ip={cfg.ip or '-'} gateway={cfg.gateway or '-'}"
+    )
+    print(f"    api-token: {'set' if cfg.api_token else 'MISSING'}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="vm-provisioner",
+        description="Hypervisor-modular VM provisioning with NoCloud Cloud-Init.",
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("-v", "--verbose", action="store_true", help="DEBUG logging")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add_site(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "site",
+            nargs="?",
+            help="Site profile name from site-conf/ (menu if omitted)",
+        )
+
+    sp = sub.add_parser("create", help="Create and boot the VM for SITE")
+    add_site(sp)
+    sp.add_argument(
+        "--output-dir",
+        help="Where to write cidata.iso (default: site-conf/<site>/artifacts)",
+    )
+    sp.add_argument("--wait", action="store_true", help="Wait for SSH after boot")
+    sp.add_argument(
+        "--ssh-timeout",
+        type=int,
+        default=600,
+        help="Seconds to wait for SSH with --wait",
+    )
+    sp.set_defaults(func=cmd_create)
+
+    sp = sub.add_parser("destroy", help="Stop and remove the VM for SITE")
+    add_site(sp)
+    sp.set_defaults(func=cmd_destroy)
+
+    sp = sub.add_parser("status", help="Show VM state for SITE")
+    add_site(sp)
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser(
+        "render-iso", help="Render cloud-init templates / build cidata.iso"
+    )
+    add_site(sp)
+    sp.add_argument(
+        "--output",
+        "-o",
+        help="Output ISO path (default: site-conf/<site>/artifacts/cidata.iso)",
+    )
+    sp.add_argument(
+        "--render-only",
+        action="store_true",
+        help="Print rendered files instead of building ISO",
+    )
+    sp.set_defaults(func=cmd_render_iso)
+
+    sp = sub.add_parser("validate-site", help="Validate site-conf/<SITE> only")
+    add_site(sp)
+    sp.set_defaults(func=cmd_validate_site)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        return args.func(args)
+    except (DriverError, ValueError, FileNotFoundError, RuntimeError) as exc:
+        print(f"[-] Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
