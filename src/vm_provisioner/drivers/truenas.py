@@ -23,6 +23,7 @@ import logging
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -45,6 +46,11 @@ class TrueNASDriver(BaseDriver):
         self._base = cfg.endpoint.rstrip("/") + "/api/v2.0"
         self._ctx = ssl.create_default_context()
         if not cfg.verify_ssl:
+            log.warning(
+                "SECURITY WARNING: SSL verification is disabled for %s. "
+                "API traffic to TrueNAS is vulnerable to MITM attacks.",
+                cfg.endpoint,
+            )
             self._ctx.check_hostname = False
             self._ctx.verify_mode = ssl.CERT_NONE
 
@@ -84,7 +90,8 @@ class TrueNASDriver(BaseDriver):
 
     def _dataset_exists(self, name: str) -> bool:
         try:
-            self._request("GET", f"pool/dataset/id/{name}")
+            encoded_id = urllib.parse.quote(name, safe="")
+            self._request("GET", f"pool/dataset/id/{encoded_id}")
             return True
         except DriverError:
             return False
@@ -96,8 +103,8 @@ class TrueNASDriver(BaseDriver):
         return {
             "name": self.cfg.vm_name,
             "vcpus": self.cfg.vcpus,
-            "memory": self.cfg.memory_mb * 1024 * 1024,
-            "bootloader": "GRUB",
+            "memory": self.cfg.memory_mb,
+            "bootloader": "UEFI",
             "devices": [
                 {
                     "dtype": "DISK",
@@ -117,9 +124,78 @@ class TrueNASDriver(BaseDriver):
             ],
         }
 
+    def image_stream_command(self, image: Path) -> str:
+        """Return the SSH one-liner to stream the verified base image to the zvol."""
+        zvol = self._zvol_path()
+        host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
+        return f"ssh root@{host} 'dd of=/dev/zvol/{zvol} bs=4M status=progress conv=fsync' < {image}"
+
+    def upload_file(self, local_path: Path, remote_dest: str) -> None:
+        """Upload a file (e.g. cidata.iso) to TrueNAS SCALE via REST API multipart upload."""
+        import uuid
+
+        boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
+        data_payload = json.dumps(
+            {"method": "filesystem.put", "params": [remote_dest, {"mode": 420}]}
+        )
+        file_bytes = local_path.read_bytes()
+
+        body = bytearray()
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(b'Content-Disposition: form-data; name="data"\r\n\r\n')
+        body.extend(data_payload.encode())
+        body.extend(b"\r\n")
+
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(
+            f'Content-Disposition: form-data; name="file"; filename="{local_path.name}"\r\n'.encode()
+        )
+        body.extend(b"Content-Type: application/octet-stream\r\n\r\n")
+        body.extend(file_bytes)
+        body.extend(b"\r\n")
+        body.extend(f"--{boundary}--\r\n".encode())
+
+        headers = {
+            "Authorization": f"Bearer {self.cfg.api_token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(body)),
+        }
+        url = f"{self._base}/core/upload"
+        req = urllib.request.Request(
+            url, data=bytes(body), headers=headers, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(
+                req, timeout=self.cfg.timeout_sec, context=self._ctx
+            ) as resp:
+                resp_text = resp.read().decode("utf-8")
+                log.info("Upload response for %s: %s", remote_dest, resp_text[:200])
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            log.warning(
+                "TrueNAS core/upload -> HTTP %d: %s. "
+                "If core/upload is restricted, transfer %s to %s manually (e.g. scp).",
+                exc.code,
+                detail,
+                local_path,
+                remote_dest,
+            )
+        except urllib.error.URLError as exc:
+            log.warning(
+                "Could not reach TrueNAS core/upload: %s. "
+                "Ensure %s is available at %s on TrueNAS.",
+                exc.reason,
+                local_path,
+                remote_dest,
+            )
+
     # ------------------------------------------------------------- lifecycle
     def create_vm(self, cidata_iso: Path, image: Path) -> dict:
         cfg = self.cfg
+        existing = self.status()
+        if existing["state"] != "absent":
+            raise DriverError(f"VM '{cfg.vm_name}' already exists; destroy it first")
+
         dataset = f"{cfg.pool}/{cfg.dataset}"
         if not self._dataset_exists(dataset):
             self._request(
@@ -140,24 +216,19 @@ class TrueNASDriver(BaseDriver):
         # or `zfs send | ssh`). Here we record the intent and verify the
         # image locally; the operator streams it before boot. The image path
         # passed in is the SHA256-verified cache copy.
+        stream_cmd = self.image_stream_command(image)
         log.info(
             "Base image %s (sha256 verified) must be streamed into /dev/zvol/%s "
-            "before first boot (e.g. via the TrueNAS share/WebDAV endpoint).",
+            "before first boot. Example command:\n    %s",
             image,
             zvol,
+            stream_cmd,
         )
 
         iso_name = cidata_iso.name
-        iso_dest = f"/{dataset}/{iso_name}"
-        log.info(
-            "Uploading %s to %s (upload via TrueNAS upload endpoint)",
-            cidata_iso,
-            iso_dest,
-        )
-
-        existing = self.status()
-        if existing["state"] != "absent":
-            raise DriverError(f"VM '{cfg.vm_name}' already exists; destroy it first")
+        iso_dest = f"/mnt/{dataset}/{iso_name}"
+        log.info("Uploading %s to %s on TrueNAS...", cidata_iso, iso_dest)
+        self.upload_file(cidata_iso, iso_dest)
 
         result = self._request("POST", "vm", self._vm_payload(iso_dest))
         self._request("POST", f"vm/id/{result['id']}/start")
@@ -196,6 +267,12 @@ class TrueNASDriver(BaseDriver):
     def wait_for_ssh(self, timeout_sec: int = 600, poll_sec: int = 10) -> bool:
         import socket
 
+        if not self.cfg.ip:
+            raise DriverError(
+                f"Cannot wait for SSH: site profile '{self.cfg.site}' has no IP configured "
+                "(network.ip is blank). When using DHCP, discover the guest IP via TrueNAS "
+                "or your DHCP server before attempting SSH."
+            )
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
             if self.status()["state"] == "absent":

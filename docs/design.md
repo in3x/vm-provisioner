@@ -1,0 +1,125 @@
+# Design & Technical Specifications
+
+This document outlines the core technical mechanisms, state transitions, and design patterns powering `vm-provisioner`.
+
+## 1. Two-Stage Configuration Lifecycle (`site-conf-pattern`)
+
+Configuration is managed in two explicit stages, completely decoupling generic upstream defaults from sensitive, site-specific infrastructure settings:
+
+```text
+┌────────────────────────┐
+│  conf/                 │ Canonical upstream templates & defaults
+│  vm-provisioner.conf   │ (Committed to VCS; zero secrets)
+└───────────┬────────────┘
+            │
+            │ Stage 1: admin/site-profile.sh <site>
+            ▼
+┌────────────────────────┐
+│  site-conf/<site>/     │ Concrete site profiles (Ignored by VCS)
+│  ├── vm-provisioner.conf│ Non-secret production settings (IPs, MAC, disk size)
+│  └── api-token         │ TrueNAS API token (Permissions 0600)
+└───────────┬────────────┘
+            │
+            │ Stage 2: vm-provisioner create <site>
+            ▼
+┌────────────────────────┐
+│  Target Hypervisor     │ Running VM instance + provisioned ZFS storage
+│  (TrueNAS SCALE)       │
+└────────────────────────┘
+```
+
+### Stage 1 Mechanics
+- **First Run (Initialization)**: `admin/site-profile.sh <site>` copies `conf/vm-provisioner.conf` into `site-conf/<site>/vm-provisioner.conf` and creates an empty `site-conf/<site>/api-token` placeholder with permissions `0600`.
+- **Subsequent Runs (Upstream Merge)**: When upstream adds new configuration sections (e.g. `[mounts]` or `[hardening]`), `admin/site-profile.sh` performs a key-wise deep merge. It appends newly introduced keys with their default values into the site profile while strictly preserving all existing site-customized values.
+
+---
+
+## 2. Deterministic Site Resolution (`resolve_site`)
+
+In compliance with the project's **Zero-Magic** engineering standard:
+- **No environment variable overrides** (`$SITE`, `$TARGET_VM`).
+- **No hostname guessing** based on `$(hostname)` or DNS lookups.
+- **No hidden state files** or `.last-used` tracking caches.
+
+### Resolution Logic
+```text
+Invocation:
+├── CLI argument passed ($1 / args.site)?
+│   ├── YES ──► Validate regex ^[a-zA-Z0-9_-]+$
+│   │           Validate site-conf/<site>/ exists
+│   │           Use immediately (supports non-interactive CI/CD)
+│   └── NO
+│       ├── Interactive TTY session?
+│       │   ├── YES ──► Scan site-conf/*, display numbered menu, prompt user
+│       │   └── NO  ──► Exit 1 with error: "Site argument required in non-interactive environment"
+```
+
+Both the Bash wrapper (`admin/site-profile.sh`) and the Python core engine (`src/vm_provisioner/site_resolver.py`) implement identical resolution algorithms.
+
+---
+
+## 3. Cloud-Init NoCloud Seed Generation
+
+The guest operating system is configured using Cloud-Init's `NoCloud` datasource.
+
+### Rendered Artifacts
+1. **`user-data`**:
+   - Package installation list (`borgbackup`, `python3`, `openssh-server`, `nfs-common`, `ufw`).
+   - Creation of the default unprivileged administrative user `admin` with passwordless sudo.
+   - Injection of SSH authorized public keys.
+   - Disable password-based SSH authentication (`ssh_pwauth: false`).
+   - Configuration of remote storage mounts (e.g. NFS shares).
+   - Post-boot hardening commands via `runcmd`.
+2. **`meta-data`**:
+   - `instance-id`: Deterministically set to `vm-provisioner-<site>-<vm_name>`.
+   - `local-hostname`: Set to `<vm_name>`.
+3. **`network-config`**:
+   - Netplan v2 configuration matching the physical MAC address of the virtual NIC.
+   - Static IP address, subnet CIDR, default gateway, and DNS servers (or DHCP toggle).
+
+### ISO Construction
+The three seed files are written to a temporary staging directory and packed into an ISO 9660 filesystem:
+```bash
+xorriso -as genisoimage \
+    -output site-conf/<site>/artifacts/cidata.iso \
+    -volid cidata \
+    -joliet -rock \
+    <staging-dir>
+```
+The volume label **must strictly be `cidata`**; this is the identifier Cloud-Init searches for across all CD-ROM and block devices during the early boot sequence.
+
+---
+
+## 4. Hypervisor Driver Lifecycle Contract
+
+All hypervisor backends implement the `BaseDriver` abstract base class:
+
+```mermaid
+stateDiagram-v2
+    [*] --> absent: Site profile defined
+    absent --> creating: create_vm(iso, image)
+    creating --> running: Zvol created + image streamed + ISO attached + VM started
+    running --> waiting: wait_for_ssh()
+    waiting --> ready: Port 22 open & answering
+    ready --> stopped: stop_vm()
+    stopped --> absent: destroy_vm()
+    running --> absent: destroy_vm() (Force stop & delete)
+```
+
+### Driver Methods
+- `create_vm(cidata_iso: Path, image: Path) -> dict`: Ensures ZFS datasets and zvols exist, uploads the NoCloud ISO, configures VM hardware (UEFI bootloader, memory in MiB, VirtIO disk and NIC), and starts the VM.
+- `destroy_vm() -> None`: Idempotently stops the virtual machine and deletes the VM definition from the hypervisor.
+- `status() -> dict`: Returns the live execution state (`{"state": "running"|"stopped"|"absent", "id": ...}`).
+- `wait_for_ssh(timeout_sec: int, poll_sec: int) -> bool`: Probes TCP port 22 on the configured guest IP address until the SSH server becomes responsive.
+
+---
+
+## 5. Base Image Caching & Verification Pipeline
+
+Base cloud images (e.g. Debian 12 `genericcloud.raw`) are managed through `src/vm_provisioner/image_cache.py`:
+
+1. **Resolution**: Determines cache destination under `~/.cache/vm-provisioner/images/<filename>`.
+2. **Cache Hit Check**: If the target file exists, its SHA256 checksum is computed. If it matches `image.sha256` in the site profile, the local file is returned immediately.
+3. **Download**: If missing or corrupted, the image is downloaded to a temporary `.part` file using Python standard library `urllib.request`.
+4. **Verification**: The SHA256 digest is verified before replacing the final destination. A checksum mismatch immediately aborts provisioning and deletes the partial artifact.
+5. **Streaming**: The verified raw image is streamed bit-for-bit into the target TrueNAS zvol via SSH `dd`.

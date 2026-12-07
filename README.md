@@ -9,7 +9,19 @@ over the network. Core engine is **Python 3.9+ standard library only**, packaged
 as a zipapp (`dist/vm-provisioner.pyz`); thin hardened Bash wrappers handle
 lifecycle and profile management.
 
-## Architecture
+---
+
+## Technical Documentation
+
+Detailed architectural, technical, and operational specifications are available in `docs/`:
+
+- [**System Architecture & Topology**](docs/architecture.md): 4-tier model, WSL vs TrueNAS vs XCP-ng, 90/10 split, data flows, and account boundary segregation.
+- [**Design & Specifications**](docs/design.md): Two-stage configuration lifecycle, deterministic site resolution, Netplan MAC matching, and driver lifecycle contracts.
+- [**Security & Threat Model**](docs/security.md): Security boundaries, token storage (`chmod 0600`), cryptographic SHA256 image verification, and guest hardening.
+
+---
+
+## Architectural Highlights
 
 ```text
 site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cloud_init.py ──► cidata.iso (NoCloud)
@@ -20,164 +32,232 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
 ```
 
 - **90% guest-portable layer — `cloud-init/` templates.** OS packages
-  (`borgbackup`, `python3`, `openssh-server`, `nfs-common`), users, SSH
+  (`borgbackup`, `python3`, `openssh-server`, `nfs-common`, `ufw`), users, SSH
   authorized keys, mounts (e.g. `/var/backups/borg-repo`), and firewall/sysctl
-  hardening live in `user-data.tpl`, `meta-data.tpl`, `network-config.tpl`.
-  They are identical for every hypervisor.
+  hardening live in `user-data.tpl`, `meta-data.tpl`, and `network-config.tpl`.
+  They run identically on any hypervisor backend.
 - **10% pluggable driver layer — `src/vm_provisioner/drivers/`.**
   `base_driver.py` defines the lifecycle contract (`create_vm`, `destroy_vm`,
-  `status`, `wait_for_ssh`). `truenas.py` implements TrueNAS SCALE via the
-  REST API v2.0 (zvol + VM + ISO + NIC/MAC + boot). `xcpng.py` is a clean
-  stub showing how an XCP-ng `xe`-based driver plugs in later without touching
-  templates or CLI flags.
+  `status`, `wait_for_ssh`). `truenas.py` provisions on TrueNAS SCALE via
+  REST API v2.0 (zvol + VM + ISO + NIC/MAC + boot). `xcpng.py` provides an
+  interface-ready stub for future XCP-ng XenAPI integration.
+- **Cross-hypervisor networking rule:**
+  `cloud-init/network-config.tpl` matches NICs by **MAC address**
+  (`match: { macaddress: "..." }`) in Netplan v2 — never by kernel interface name
+  (`enp0s3` vs `eth0`), which differs across TrueNAS SCALE, XCP-ng, and
+  libvirt/KVM.
 
-### Cross-hypervisor networking rule
+---
 
-`cloud-init/network-config.tpl` matches NICs by **MAC address**
-(`match: { macaddress: "..." }`) in Netplan v2 — never by kernel interface name
-(`enp0s3` vs `eth0`), which differs across TrueNAS SCALE, XCP-ng, and
-libvirt/KVM. The MAC comes from `vm.mac_address` in the site profile and is
-also set on the hypervisor NIC, so guest and host agree.
-
-## Repository layout
+## Repository Layout
 
 ```text
 vm-provisioner/
-├── conf/vm-provisioner.conf        # canonical upstream TOML template
-├── site-conf/<site>/               # concrete profiles (jj-ignored; may hold api-token, 0600)
-├── admin/site-profile.sh           # two-stage profile creator & upstream merge
+├── conf/vm-provisioner.conf        # Canonical upstream TOML template
+├── site-conf/<site>/               # Concrete profiles (jj-ignored; holds api-token, 0600)
+├── admin/site-profile.sh           # Two-stage profile creator & upstream merge tool
 ├── cloud-init/*.tpl                # NoCloud user-data / meta-data / network-config
-├── src/vm_provisioner/             # stdlib-only engine + drivers/
+├── docs/                           # Architecture, design, and security specifications
+├── src/vm_provisioner/             # Stdlib-only engine + drivers/
 ├── scripts/                        # build-zipapp.sh, install.sh, uninstall.sh, self-backup.sh
-└── tests/test_provisioner.py       # stdlib unittest suite
+└── tests/test_provisioner.py       # Stdlib unittest suite (35 tests)
 ```
 
-## WSL setup
+---
+
+## WSL Workstation Setup
+
+Run these commands locally in your WSL distribution:
 
 ```bash
-# 1. ISO builder for NoCloud cidata.iso (one of the two is required)
-sudo apt-get install -y xorriso        # or: genisoimage
+# 1. Install prerequisites (ISO generator for NoCloud seed)
+sudo apt-get update && sudo apt-get install -y xorriso
 
-# 2. Build the zipapp and run the tests
+# 2. Build the self-contained zipapp
 ./scripts/build-zipapp.sh
+
+# 3. Execute the unit test suite
 python3 -m unittest discover -s tests -v
 
-# 3. (Optional) install into ~/.local/bin
+# 4. (Recommended) Install vm-provisioner to ~/.local/bin
 ./scripts/install.sh
 ```
 
-`cloud_init.py` fails with the `sudo apt-get install -y xorriso` hint if no ISO
-tool is present.
+When installed via [`scripts/install.sh`](#scriptsinstallsh), the zipapp is placed into `~/.local/bin/vm-provisioner` and configures a clean drop-in loader in `~/.bashrc.d/vm-provisioner.bash` (with explicit confirmation).
 
-## Site-profile lifecycle (`admin/site-profile.sh`)
+---
 
-Follows the `site-conf-pattern` standard: `conf/` owns upstream templates,
-`site-conf/<site>/` holds concrete per-site configs (jj-ignored).
+## TrueNAS SCALE System Setup
+
+Follow these steps on your TrueNAS SCALE server before provisioning your first VM:
+
+### 1. Storage Pool & Dataset Preparation
+Ensure the storage pool and parent dataset exist for VM disks and ISOs:
+```bash
+# From TrueNAS web UI: Datasets -> Add Dataset
+# Dataset Name: vms (under your primary pool, e.g. tank/vms)
+# Dataset Type: Generic (filesystem)
+```
+When `vm-provisioner create` runs, it automatically creates the zvol `/dev/zvol/<pool>/<dataset>/<vm-name>` and uploads `cidata.iso` into `/mnt/<pool>/<dataset>/`.
+
+### 2. User Accounts & API Keys: "Do I need a dedicated user account?"
+
+> **Short Answer**: You can use an API key from the built-in `admin` account for testing, but in production, **create a dedicated service account** (e.g. `vm-provisioner`).
+>
+> **Is this the same user account as what is needed for the SR on XCP-ng?**
+> **NO.** They operate in completely separate layers and security boundaries:
+
+| Account / Credential | System Plane | Protocol | Role & Purpose |
+| :--- | :--- | :--- | :--- |
+| **`vm-provisioner` (TrueNAS)** | TrueNAS Management Plane | HTTPS REST API (`Bearer <token>`) | Creates datasets, zvols, VM hardware definitions, and starts/stops VMs. |
+| **XCP-ng Storage Repository (SR)** | TrueNAS Storage Data Plane | NFSv3/NFSv4 or iSCSI | Stores VM disks for XCP-ng hypervisors. Uses **host IP allowlists** (NFS) or **CHAP secrets** (iSCSI). No TrueNAS user account is used by NFS clients. |
+| **XCP-ng Pool Master (Future)** | XCP-ng Control Plane | XenAPI / `xe` over SSH | Communicates with the XCP-ng pool coordinator using XCP-ng PAM/root credentials. |
+| **Guest OS User (`admin`)** | Guest Operating System | SSH (Port 22) | Injected into the guest by Cloud-Init with SSH public keys; runs inside the VM only. |
+
+### 3. Step-by-Step TrueNAS Service Account Setup
+1. Log in to the TrueNAS SCALE Web UI.
+2. Navigate to **Credentials → Local Users → Add**:
+   - **Full Name**: `VM Provisioner Service`
+   - **Username**: `vm-provisioner`
+   - **Shell**: `nologin` (or `bash` if you wish to stream disk images over SSH under this user)
+   - **Auxiliary Groups**: `builtin_administrators` (or assign custom RBAC privileges in TrueNAS 24.04+)
+3. In TrueNAS SCALE 24.04+ (Dragonfish / Electric Eel):
+   - Under **Privileges / Roles**, grant:
+     - `Virtual Machine Management (Read/Write)`
+     - `Dataset Management (Read/Write)`
+4. Navigate to **Credentials → API Keys → Add**:
+   - **Name**: `vm-provisioner-key`
+   - **User**: `vm-provisioner`
+   - Click **Save** and copy the generated token immediately.
+
+---
+
+## Quickstart: Provision a TrueNAS VM
+
+Step-by-step walkthrough from initial profile creation to a running, hardened VM:
 
 ```bash
-admin/site-profile.sh my-vm        # Run 1: copy conf/ templates into site-conf/my-vm/
-admin/site-profile.sh my-vm        # Run N: merge new upstream keys, keep site values
-admin/site-profile.sh --list       # list profiles
-admin/site-profile.sh --diff my-vm # show template vs site diff
-admin/site-profile.sh              # interactive numbered menu (no arg)
-```
-
-Site resolution is **deterministic**: pass `<site>` on the CLI, or pick from the
-interactive menu. There is no hostname guessing, no environment-variable
-fallback, no hidden state file. The same rule is implemented in Python as
-`site_resolver.resolve_site()` for the CLI commands.
-
-Then edit `site-conf/<site>/vm-provisioner.conf` (endpoint, image URL+SHA256,
-MAC, network, sizing) and put the TrueNAS API token in
-`site-conf/<site>/api-token` (`chmod 600`, created as a placeholder on run 1).
-
-## TrueNAS SCALE API token setup
-
-1. On TrueNAS SCALE: **System Settings → API Keys → Add**.
-2. Give it a role permitted to manage `pool/dataset` and `vm` (e.g. **Full Admin**
-   or a custom role with `VM` + `DATASET` write).
-3. Copy the token into `site-conf/<site>/api-token`:
-   ```bash
-   printf '%s\n' 'truenas-api-key-...' > site-conf/<site>/api-token
-   chmod 600 site-conf/<site>/api-token
-   ```
-4. Point `hypervisor.endpoint` at your NAS, e.g. `https://truenas.lan`.
-   Set `verify_ssl = false` only for self-signed certs during testing.
-
-The driver uses REST v2.0 (`/api/v2.0/pool/dataset`, `/api/v2.0/vm`) with
-`Authorization: Bearer <token>` via stdlib `urllib`. It creates the dataset and
-a zvol (`disk_gb` GiB), records the SHA256-verified base image to stream into
-the zvol, uploads the NoCloud ISO, creates the VM (disk + CD-ROM + virtio NIC
-with the profile MAC), and starts it.
-
-## Command / CLI reference
-
-All commands take `[SITE]` as a positional argument (menu if omitted in a TTY):
-
-```text
-vm-provisioner create SITE [--output-dir DIR] [--wait] [--ssh-timeout N]
-    Build cidata.iso, download+SHA256-verify the base image, create & boot the VM.
-vm-provisioner destroy SITE
-    Stop and delete the VM (idempotent).
-vm-provisioner status SITE
-    Print VM state; exit 0 if running, 2 otherwise.
-vm-provisioner render-iso SITE [-o OUT.iso] [--render-only]
-    Render cloud-init templates; --render-only prints them without building the ISO.
-vm-provisioner validate-site SITE
-    Load and validate the profile (endpoint, sha256, MAC, static network, token).
-```
-
-Scripts:
-
-| Script | Purpose | Privileges |
-| :--- | :--- | :--- |
-| [`scripts/build-zipapp.sh`](#scriptsbuild-zipappsh) | Build `dist/vm-provisioner.pyz` (stdlib-only check included) | user |
-| [`scripts/install.sh`](#scriptsinstallsh) | Install zipapp to `~/.local/bin`, offer `~/.bashrc.d` drop-in | user |
-| [`scripts/uninstall.sh`](#scriptsuninstallsh) | Remove installed artifacts (`--purge-data` also drops the image cache) | user |
-| [`scripts/self-backup.sh`](#scriptsself-backupsh) | Timestamped tarball incl. `site-conf/` secrets (output chmod 600) | user |
-| [`admin/site-profile.sh`](#adminsite-profilesh) | Two-stage site profile lifecycle | user |
-
-Examples:
-
-```bash
+# 1. Initialize a new site profile from canonical templates
 admin/site-profile.sh truenas-backup-vm
+
+# 2. Store the TrueNAS API token (enforces chmod 0600)
+printf '%s\n' 'YOUR_TRUENAS_API_TOKEN_HERE' > site-conf/truenas-backup-vm/api-token
+chmod 600 site-conf/truenas-backup-vm/api-token
+
+# 3. Configure site settings
 $EDITOR site-conf/truenas-backup-vm/vm-provisioner.conf
+```
+
+### Example `site-conf/truenas-backup-vm/vm-provisioner.conf`:
+```toml
+driver = "truenas"
+
+[hypervisor]
+endpoint = "https://truenas.example.lan"
+verify_ssl = true
+timeout_sec = 30
+
+[storage]
+pool = "tank"
+dataset = "vms"
+
+[image]
+url = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.raw"
+sha256 = "6576628045958c281df8d64119d6718816f19a008c5ea4c856358c2a41d9c63b"
+
+[vm]
+name = "backup-vm"
+vcpus = 2
+memory_mb = 4096
+disk_gb = 64
+mac_address = "02:00:00:10:00:01"       # Stable MAC for Netplan matching
+
+[network]
+mode = "static"
+ip = "192.168.1.50"
+cidr = "24"
+gateway = "192.168.1.1"
+dns = ["192.168.1.1", "1.1.1.1"]
+
+[ssh]
+authorized_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... operator@workstation"]
+
+[mounts]
+entries = [
+  { source = "192.168.1.1:/mnt/tank/backups", target = "/var/backups/borg-repo", fstype = "nfs" },
+]
+
+[hardening]
+disable_password_auth = true
+enable_firewall = true
+```
+
+### 4. Validate, Stream Base Image & Provision
+```bash
+# Verify profile syntax and required fields
 vm-provisioner validate-site truenas-backup-vm
-vm-provisioner render-iso truenas-backup-vm --render-only   # inspect before boot
-vm-provisioner create truenas-backup-vm --wait               # boot + wait for SSH
+
+# Inspect rendered Cloud-Init seed files (dry run)
+vm-provisioner render-iso truenas-backup-vm --render-only
+
+# Provision the VM and wait for SSH availability
+vm-provisioner create truenas-backup-vm --wait
+```
+
+### 5. Streaming the Base Image to TrueNAS
+When `create` runs, it creates the target zvol `/dev/zvol/<pool>/<dataset>/<vm-name>` and logs the verified cache path of the downloaded cloud image. Stream the raw image directly into the block device over SSH:
+```bash
+# Example displayed by the provisioner:
+ssh root@truenas.example.lan 'dd of=/dev/zvol/tank/vms/backup-vm bs=4M status=progress conv=fsync' < ~/.cache/vm-provisioner/images/debian-12-genericcloud-amd64.raw
+```
+
+### 6. Access and Teardown
+```bash
+# Connect to the newly provisioned guest
+ssh admin@192.168.1.50
+
+# Check live state
 vm-provisioner status truenas-backup-vm
+
+# Stop and delete the VM when needed
 vm-provisioner destroy truenas-backup-vm
 ```
 
-## Security notes
+---
 
-- **Never commit secrets.** `site-conf/*/` is in `.gitignore`; `api-token` is
-  created `chmod 600`. `scripts/self-backup.sh` output is `chmod 600` because it
-  intentionally includes `site-conf/`.
-- The API token is read only from `site-conf/<site>/api-token` — never from the
-  TOML config, environment, or CLI.
-- Base images are **SHA256-verified** (`image_cache.fetch_image`) before use;
-  a mismatch aborts provisioning.
-- Guest hardening defaults: `PasswordAuthentication no`, SSH keys only, `ufw`
-  enabled allowing OpenSSH.
+## Command & CLI Reference
 
-## Anti-patterns (do not do these)
+All CLI subcommands accept an optional `[SITE]` argument. If omitted in an interactive terminal, `vm-provisioner` displays a numbered menu of profiles in `site-conf/`.
 
-- **No hardcoded secrets** in code, templates, or committed configs.
-- **No interface-name matching** in Netplan (`enp0s3`/`eth0`) — always match on
-  `macaddress`.
-- **No hostname/env-var guessing** for site resolution — CLI arg or menu only.
-- **No third-party Python dependencies** in the engine — stdlib only; the build
-  script fails if a non-stdlib import appears.
-- **No intermediate `.env` files** — concrete TOML config files directly.
-
-## Version control
-
-Jujutsu (`jj`) only — never raw `git`:
-
-```bash
-jj --no-pager status
-jj --no-pager diff
-jj --no-pager describe -m "<imperative message>"
-jj --no-pager new
+```text
+vm-provisioner create [SITE] [--output-dir DIR] [--wait] [--ssh-timeout N]
+    Build cidata.iso, verify image, create ZFS volume, upload ISO, boot VM.
+vm-provisioner destroy [SITE]
+    Stop and delete the VM definition (idempotent).
+vm-provisioner status [SITE]
+    Print live hypervisor execution state (exit 0 if running, 2 otherwise).
+vm-provisioner render-iso [SITE] [-o OUT.iso] [--render-only]
+    Render templates into cidata.iso; --render-only prints seed text to stdout.
+vm-provisioner validate-site [SITE]
+    Verify profile schema, endpoint, token presence, and network settings.
 ```
+
+### Administrative Scripts
+
+| Script | Purpose | Privileges | Anchor Link |
+| :--- | :--- | :--- | :--- |
+| `admin/site-profile.sh` | Two-stage profile creator & upstream template merge | User | [`admin/site-profile.sh`](#adminsite-profilesh) |
+| `scripts/build-zipapp.sh` | Package `dist/vm-provisioner.pyz` (stdlib guard included) | User | [`scripts/build-zipapp.sh`](#scriptsbuild-zipappsh) |
+| `scripts/install.sh` | Install zipapp to `~/.local/bin` with `~/.bashrc.d` drop-in | User | [`scripts/install.sh`](#scriptsinstallsh) |
+| `scripts/uninstall.sh` | Clean removal of binaries (`--purge-data` removes cache) | User | [`scripts/uninstall.sh`](#scriptsuninstallsh) |
+| `scripts/self-backup.sh` | Tarball backup including `site-conf/` (chmod 0600) | User | [`scripts/self-backup.sh`](#scriptsself-backupsh) |
+
+---
+
+## Security Best Practices
+
+1. **Keep Secrets Out of VCS**: `site-conf/*/` is ignored by `.gitignore`. Never commit `api-token` or customized IP/MAC tables.
+2. **File Permissions**: Ensure `chmod 600 site-conf/<site>/api-token` is maintained.
+3. **Verify SSL**: Always set `verify_ssl = true` in production environments.
+4. **Isolated Storage**: Ensure ZFS datasets used for VMs do not expose sensitive host mountpoints.
+5. **Guest Security**: The default cloud-init profile enforces `ufw` firewall activation and locks password logins.

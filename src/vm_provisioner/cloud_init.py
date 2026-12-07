@@ -37,6 +37,7 @@ DEFAULT_PACKAGES = [
     "python3",
     "openssh-server",
     "nfs-common",
+    "ufw",
 ]
 
 
