@@ -113,6 +113,14 @@ create_profile() {
         sed -i "s/^name = \"backup-vm\"/name = \"$site\"/" "$dest/$PROFILE_CONF"
     fi
 
+    # Auto-fetch upstream checksum for the configured cloud image
+    local upstream_hash
+    upstream_hash=$(PYTHONPATH="$REPO_ROOT/src" python3 -m vm_provisioner get-image-hash "$dest/$PROFILE_CONF" 2>/dev/null | awk '/Official (SHA256|SHA512):/ {print $4}' || true)
+    if [[ -n "$upstream_hash" && -f "$dest/$PROFILE_CONF" ]]; then
+        sed -i "s/^sha256 = .*/sha256 = \"$upstream_hash\"/" "$dest/$PROFILE_CONF"
+        echo "[+] Injected upstream checksum: ${upstream_hash:0:16}..."
+    fi
+
     # Placeholder for the secret API token; operator fills it in, chmod 600.
     if [[ ! -f "$dest/api-token" ]]; then
         printf 'REPLACE_WITH_TRUENAS_API_TOKEN\n' > "$dest/api-token"

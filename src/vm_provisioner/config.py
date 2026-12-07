@@ -182,8 +182,11 @@ def validate_site_config(cfg: SiteConfig) -> None:
         )
     if not cfg.image_url.startswith(("http://", "https://")):
         problems.append(f"image.url must be an http(s) URL, got '{cfg.image_url}'")
-    if not cfg.image_sha256 or len(cfg.image_sha256) != 64:
-        problems.append("image.sha256 must be a 64-char hex SHA256 of the cloud image")
+    if not cfg.image_sha256 or len(cfg.image_sha256) not in (64, 128):
+        problems.append(
+            "image.sha256 must be a 64-char hex SHA256 (Ubuntu/Fedora) or 128-char hex SHA512 (Debian) digest. "
+            f"Run: vm-provisioner get-image-hash {cfg.site}"
+        )
     if not cfg.mac_address:
         problems.append("vm.mac_address is required (Netplan matches on MAC)")
     if cfg.net_mode == "static":

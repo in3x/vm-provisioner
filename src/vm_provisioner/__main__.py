@@ -26,7 +26,7 @@ from . import __version__
 from .base_driver import DriverError, get_driver
 from .cloud_init import build_cidata_iso, render_all
 from .config import load_site_config
-from .image_cache import fetch_image
+from .image_cache import fetch_image, lookup_upstream_hash
 from .mac_util import check_mac_collisions, generate_unique_mac
 from .site_resolver import resolve_site, site_path
 
@@ -161,6 +161,74 @@ def cmd_generate_mac(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_get_image_hash(args: argparse.Namespace) -> int:
+    custom_root = (
+        args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
+    )
+    target = args.target
+    url = target
+    site_conf_file = None
+
+    if (
+        target
+        and (target.endswith(".conf") or "/" in target)
+        and Path(target).is_file()
+    ):
+        site_conf_file = Path(target)
+        from .config import load_toml
+
+        raw = load_toml(site_conf_file)
+        url = raw.get("image", {}).get("url", "")
+        print(f"[*] Config '{target}' image URL: {url}")
+    elif target and not target.startswith(("http://", "https://")):
+        try:
+            site_dir = site_path(target, custom_root)
+            site_conf_file = site_dir / "vm-provisioner.conf"
+            # load raw to bypass validation since sha256 is currently missing
+            from .config import load_toml
+
+            raw = load_toml(site_conf_file)
+            url = raw.get("image", {}).get("url", "")
+            print(f"[*] Site '{target}' image URL: {url}")
+        except (OSError, KeyError, ValueError, SystemExit) as exc:
+            log.debug("Site config lookup skipped: %s", exc)
+
+    if not url:
+        site = resolve_site(None, custom_root)
+        site_dir = site_path(site, custom_root)
+        site_conf_file = site_dir / "vm-provisioner.conf"
+        from .config import load_toml
+
+        raw = load_toml(site_conf_file)
+        url = raw.get("image", {}).get("url", "")
+        print(f"[*] Site '{site}' image URL: {url}")
+
+    print(f"[*] Querying upstream checksum for: {url}")
+    digest = lookup_upstream_hash(url)
+    if not digest:
+        print(
+            f"[-] Could not find official SHA256SUMS or SHA512SUMS at {url.rsplit('/', 1)[0]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    algo = "SHA512" if len(digest) == 128 else "SHA256"
+    print(f"[+] Official {algo}: {digest}")
+
+    if args.update and site_conf_file and site_conf_file.is_file():
+        import re
+
+        text = site_conf_file.read_text(encoding="utf-8")
+        text = re.sub(r'sha256\s*=\s*".*?"', f'sha256 = "{digest}"', text)
+        site_conf_file.write_text(text, encoding="utf-8")
+        print(f"[+] Updated {site_conf_file} with {algo} checksum.")
+    elif site_conf_file:
+        print(
+            f"    To auto-update profile run: vm-provisioner get-image-hash {target or ''} --update"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vm-provisioner",
@@ -240,6 +308,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="MAC address prefix (default: 52:54:00)",
     )
     sp.set_defaults(func=cmd_generate_mac)
+
+    sp = sub.add_parser(
+        "get-image-hash",
+        help="Fetch official SHA256/SHA512 checksum from image provider (Debian/Ubuntu)",
+    )
+    sp.add_argument(
+        "target",
+        nargs="?",
+        help="Site name from site-conf/ or direct image URL (defaults to active site)",
+    )
+    sp.add_argument(
+        "--update",
+        action="store_true",
+        help="Automatically write the fetched checksum into site-conf/<site>/vm-provisioner.conf",
+    )
+    sp.set_defaults(func=cmd_get_image_hash)
 
     return p
 
