@@ -343,6 +343,39 @@ class TrueNASDriver(BaseDriver):
                 remote_dest,
             )
 
+    def _detect_nic_attach(self) -> str | None:
+        """Auto-detect active bridge (br0) or physical uplink interface on TrueNAS."""
+        try:
+            ifaces = self._call("interface.query")
+            if not isinstance(ifaces, list):
+                return None
+            # 1. Prefer Linux Bridge (e.g. br0) for LAN/internet + host communication
+            for i in ifaces:
+                if i.get("type") == "BRIDGE":
+                    log.info("Auto-detected TrueNAS Linux Bridge: %s", i.get("name"))
+                    return i.get("name")
+            # 2. Physical interface with an active IP
+            for i in ifaces:
+                aliases = i.get("state", {}).get("aliases", [])
+                has_ip = any(
+                    a.get("type") == "INET"
+                    and not a.get("address", "").startswith("127.")
+                    for a in aliases
+                )
+                if has_ip and i.get("state", {}).get("link_state") == "LINK_STATE_UP":
+                    log.info(
+                        "Auto-detected TrueNAS physical uplink interface: %s",
+                        i.get("name"),
+                    )
+                    return i.get("name")
+            # 3. First physical UP interface
+            for i in ifaces:
+                if i.get("state", {}).get("link_state") == "LINK_STATE_UP":
+                    return i.get("name")
+        except (DriverError, ConnectionError, OSError) as exc:
+            log.debug("Auto-detect NIC attach query skipped: %s", exc)
+        return None
+
     # ------------------------------------------------------------- lifecycle
     def create_vm(self, cidata_iso: Path, image: Path) -> dict:
         cfg = self.cfg
@@ -381,6 +414,25 @@ class TrueNASDriver(BaseDriver):
         # 2. Attach virtual hardware devices over WebSocket
         # IMPORTANT: DISK must have order 1000 so TrueNAS assigns bootindex=1
         # CDROM must have order 1002 so TrueNAS assigns bootindex=2
+        nic_attach = cfg.nic_attach or self._detect_nic_attach()
+        nic_attrs = {
+            "dtype": "NIC",
+            "type": "VIRTIO",
+            "mac": cfg.mac_address,
+        }
+        if nic_attach:
+            nic_attrs["nic_attach"] = nic_attach
+            log.info(
+                "Attaching virtual NIC (%s) to TrueNAS interface: %s",
+                cfg.mac_address,
+                nic_attach,
+            )
+        else:
+            log.warning(
+                "No physical interface or bridge found for virtual NIC attachment! "
+                "VM may not have network/internet access."
+            )
+
         devices = [
             {
                 "vm": vm_id,
@@ -394,11 +446,7 @@ class TrueNASDriver(BaseDriver):
             {
                 "vm": vm_id,
                 "order": 1001,
-                "attributes": {
-                    "dtype": "NIC",
-                    "type": "VIRTIO",
-                    "mac": cfg.mac_address,
-                },
+                "attributes": nic_attrs,
             },
             {
                 "vm": vm_id,

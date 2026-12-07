@@ -96,10 +96,11 @@ class SiteConfig:
     cidr: str
     gateway: str
     dns: list[str]
-    ssh_keys: list[str]
-    mounts: list[dict[str, str]]
     disable_password_auth: bool
     enable_firewall: bool
+    nic_attach: str = ""
+    ssh_keys: list[str] = field(default_factory=list)
+    mounts: list[dict[str, str]] = field(default_factory=list)
     api_token: str = field(repr=False, default="")
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
 
@@ -155,6 +156,7 @@ def load_site_config(site_dir: Path, site_name: str) -> SiteConfig:
         cidr=str(net.get("cidr", "24")),
         gateway=str(net.get("gateway", "")),
         dns=[str(d) for d in net.get("dns", [])],
+        nic_attach=str(net.get("nic_attach", "")).strip(),
         ssh_keys=[str(k) for k in ssh.get("authorized_keys", [])],
         mounts=[dict(m) for m in mounts.get("entries", [])],
         disable_password_auth=bool(hard.get("disable_password_auth", True)),
