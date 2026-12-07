@@ -253,11 +253,27 @@ class TrueNASDriver(BaseDriver):
         host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
         return f"ssh root@{host} 'dd of=/dev/zvol/{zvol} bs=4M status=progress conv=fsync' < {image}"
 
+    def _ensure_zvol(self) -> str:
+        """Ensure parent dataset and target zvol exist on TrueNAS, creating if missing."""
+        cfg = self.cfg
+        dataset = f"{cfg.pool}/{cfg.dataset}"
+        if not self._dataset_exists(dataset):
+            self._call("pool.dataset.create", [{"name": dataset, "type": "FILESYSTEM"}])
+
+        zvol = self._zvol_path()
+        if not self._dataset_exists(zvol):
+            self._call(
+                "pool.dataset.create",
+                [{"name": zvol, "type": "VOLUME", "volsize": cfg.disk_gb * 1024**3}],
+            )
+            log.info("Created zvol %s (%d GiB)", zvol, cfg.disk_gb)
+        return zvol
+
     def stream_image(self, image: Path) -> None:
         """Stream the verified raw cloud image to the TrueNAS zvol over SSH."""
         import subprocess
 
-        zvol = self._zvol_path()
+        zvol = self._ensure_zvol()
         host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
         cmd = [
             "ssh",
@@ -334,17 +350,8 @@ class TrueNASDriver(BaseDriver):
         if existing["state"] != "absent":
             raise DriverError(f"VM '{cfg.vm_name}' already exists; destroy it first")
 
+        zvol = self._ensure_zvol()
         dataset = f"{cfg.pool}/{cfg.dataset}"
-        if not self._dataset_exists(dataset):
-            self._call("pool.dataset.create", [{"name": dataset, "type": "FILESYSTEM"}])
-
-        zvol = self._zvol_path()
-        if not self._dataset_exists(zvol):
-            self._call(
-                "pool.dataset.create",
-                [{"name": zvol, "type": "VOLUME", "volsize": cfg.disk_gb * 1024**3}],
-            )
-            log.info("Created zvol %s (%d GiB)", zvol, cfg.disk_gb)
 
         stream_cmd = self.image_stream_command(image)
         log.info(

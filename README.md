@@ -206,34 +206,38 @@ disable_password_auth = true
 enable_firewall = true
 ```
 
-### 4. Validate, Stream Base Image & Provision
+### 4. Validate & Stream the Base OS Image
 ```bash
-# Verify profile syntax and required fields
+# 1. Verify profile syntax, endpoint, and MAC uniqueness
 vm-provisioner validate-site truenas-backup-vm
 
-# Inspect rendered Cloud-Init seed files (dry run)
+# 2. Inspect rendered Cloud-Init seed files (dry run, optional)
 vm-provisioner render-iso truenas-backup-vm --render-only
 
-# Provision the VM and wait for SSH availability
-vm-provisioner create truenas-backup-vm --wait
+# 3. Stream the base OS image to the TrueNAS zvol over SSH
+# (This ensures the ZFS zvol is created on TrueNAS before writing the image)
+vm-provisioner stream-image truenas-backup-vm
+```
+*Tip: You can also run the manual SSH command displayed by the tool if you prefer:*
+```bash
+ssh root@192.168.21.11 'dd of=/dev/zvol/doombox/xcp-vm-backup/in3x-xcp-backup bs=4M status=progress conv=fsync' < ~/.cache/vm-provisioner/images/debian-12-genericcloud-amd64.raw
 ```
 
-### 5. Streaming the Base Image to TrueNAS
-When `create` runs, it creates the target zvol `/dev/zvol/<pool>/<dataset>/<vm-name>` and logs the verified cache path of the downloaded cloud image. Stream the raw image directly into the block device over SSH:
+### 5. Provision and Boot the VM
 ```bash
-# Example displayed by the provisioner:
-ssh root@truenas.example.lan 'dd of=/dev/zvol/tank/vms/backup-vm bs=4M status=progress conv=fsync' < ~/.cache/vm-provisioner/images/debian-12-genericcloud-amd64.raw
+# Create the VM, attach disk (bootindex=1) + NoCloud ISO (bootindex=2) + NIC, boot and wait for SSH
+vm-provisioner create truenas-backup-vm --wait
 ```
 
 ### 6. Access and Teardown
 ```bash
 # Connect to the newly provisioned guest
-ssh admin@192.168.1.50
+ssh admin@<assigned-ip>
 
 # Check live state
 vm-provisioner status truenas-backup-vm
 
-# Stop and delete the VM when needed
+# Stop and delete the VM definition when needed (zvol disk is preserved)
 vm-provisioner destroy truenas-backup-vm
 ```
 
