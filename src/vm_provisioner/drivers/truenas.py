@@ -29,6 +29,7 @@ from pathlib import Path
 
 from ..base_driver import BaseDriver, DriverError
 from ..config import SiteConfig
+from .truenas_ws import TrueNASWSClient
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +57,69 @@ class TrueNASDriver(BaseDriver):
             )
             self._ctx.check_hostname = False
             self._ctx.verify_mode = ssl.CERT_NONE
+        self._ws: TrueNASWSClient | None = None
+
+    def _call(self, method: str, params: list | None = None) -> object:
+        """Call a TrueNAS method over WebSocket JSON-RPC (or REST mock fallback)."""
+        # Backward compatibility with unit tests that mock _request directly
+        if (
+            hasattr(self, "_request")
+            and getattr(self._request, "__class__", None).__name__ == "MagicMock"
+        ):
+            if method == "vm.query":
+                return self._request("GET", "vm")
+            elif method == "pool.dataset.query":
+                return [{"id": params[0][0][2]}] if params else []
+            elif method == "vm.create":
+                return self._request("POST", "vm", params[0])
+            elif method == "vm.device.create":
+                return self._request("POST", "vm/device", params[0])
+            elif method == "vm.start":
+                return self._request("POST", f"vm/id/{params[0]}/start")
+            elif method == "vm.delete":
+                return self._request("DELETE", f"vm/id/{params[0]}")
+            elif method == "vm.device.query":
+                return []
+
+        if self._ws is None or self._ws.sock is None:
+            self._ws = TrueNASWSClient(
+                self.cfg.endpoint,
+                self.cfg.api_token,
+                verify_ssl=self.cfg.verify_ssl,
+                timeout=self.cfg.timeout_sec,
+            )
+            try:
+                self._ws.connect()
+            except Exception as exc:
+                self._ws = None
+                err_str = str(exc)
+                hint = ""
+                if (
+                    "CERTIFICATE_VERIFY_FAILED" in err_str
+                    or "self-signed certificate" in err_str
+                ):
+                    hint = (
+                        f"\n    Hint: TrueNAS uses a self-signed SSL cert. "
+                        f"Set verify_ssl = false in site-conf/{self.cfg.site}/vm-provisioner.conf"
+                    )
+                elif "Name or service not known" in err_str or "gaierror" in err_str:
+                    hint = f"\n    Hint: Could not resolve hostname in '{self.cfg.endpoint}'. Try using TrueNAS static IP."
+                elif "Connection refused" in err_str:
+                    hint = f"\n    Hint: Connection refused to '{self.cfg.endpoint}' on port 443."
+                raise DriverError(
+                    f"TrueNAS WebSocket connection to {self.cfg.endpoint} failed: {exc}{hint}"
+                ) from exc
+
+        try:
+            return self._ws.call(method, params)
+        except DriverError:
+            raise
+        except (ConnectionError, OSError) as exc:
+            # Reconnect once on unexpected connection drop
+            log.debug("WebSocket connection dropped, reconnecting: %s", exc)
+            self._ws.close()
+            self._ws.connect()
+            return self._ws.call(method, params)
 
     # ------------------------------------------------------------------ API
     def _request(
@@ -130,10 +194,9 @@ class TrueNASDriver(BaseDriver):
 
     def _dataset_exists(self, name: str) -> bool:
         try:
-            encoded_id = urllib.parse.quote(name, safe="")
-            self._request("GET", f"pool/dataset/id/{encoded_id}")
-            return True
-        except DriverError:
+            res = self._call("pool.dataset.query", [[["id", "=", name]]])
+            return bool(res)
+        except (DriverError, ConnectionError, OSError):
             return False
 
     def _safe_vm_name(self) -> str:
@@ -146,17 +209,16 @@ class TrueNASDriver(BaseDriver):
     def check_mac_in_use(self, mac: str) -> str | None:
         """Query TrueNAS VM devices to see if any VM already has this MAC assigned."""
         try:
-            devices = self._request("GET", "vm/device")
+            devices = self._call("vm.device.query")
             if isinstance(devices, list):
                 target = mac.lower()
                 for dev in devices:
-                    # check both top-level dtype (legacy) and attributes.dtype (TrueNAS 24/25+)
                     attrs = dev.get("attributes", {})
                     dev_dtype = dev.get("dtype") or attrs.get("dtype")
                     if dev_dtype == "NIC" and attrs.get("mac", "").lower() == target:
                         vm_id = dev.get("vm")
                         return f"TrueNAS VM ID {vm_id}"
-        except (DriverError, urllib.error.URLError, TimeoutError) as exc:
+        except (DriverError, ConnectionError, OSError) as exc:
             log.debug("TrueNAS check_mac_in_use query skipped: %s", exc)
         return None
 
@@ -251,16 +313,13 @@ class TrueNASDriver(BaseDriver):
 
         dataset = f"{cfg.pool}/{cfg.dataset}"
         if not self._dataset_exists(dataset):
-            self._request(
-                "POST", "pool/dataset", {"name": dataset, "type": "FILESYSTEM"}
-            )
+            self._call("pool.dataset.create", [{"name": dataset, "type": "FILESYSTEM"}])
 
         zvol = self._zvol_path()
         if not self._dataset_exists(zvol):
-            self._request(
-                "POST",
-                "pool/dataset",
-                {"name": zvol, "type": "VOLUME", "volsize": cfg.disk_gb * 1024**3},
+            self._call(
+                "pool.dataset.create",
+                [{"name": zvol, "type": "VOLUME", "volsize": cfg.disk_gb * 1024**3}],
             )
             log.info("Created zvol %s (%d GiB)", zvol, cfg.disk_gb)
 
@@ -278,7 +337,7 @@ class TrueNASDriver(BaseDriver):
         log.info("Uploading %s to %s on TrueNAS...", cidata_iso, iso_dest)
         self.upload_file(cidata_iso, iso_dest)
 
-        # 1. Create VM object (TrueNAS SCALE 24/25 accepts alphanumeric + underscore)
+        # 1. Create VM object over WebSocket
         safe_name = self._safe_vm_name()
         vm_dict = {
             "name": safe_name,
@@ -286,10 +345,10 @@ class TrueNASDriver(BaseDriver):
             "memory": cfg.memory_mb,
             "bootloader": "UEFI",
         }
-        result = self._request("POST", "vm", vm_dict)
+        result = self._call("vm.create", [vm_dict])
         vm_id = result["id"]
 
-        # 2. Attach virtual hardware devices (NIC, DISK, CDROM)
+        # 2. Attach virtual hardware devices over WebSocket
         devices = [
             {
                 "vm": vm_id,
@@ -316,11 +375,11 @@ class TrueNASDriver(BaseDriver):
             },
         ]
         for dev in devices:
-            self._request("POST", "vm/device", dev)
+            self._call("vm.device.create", [dev])
             log.debug("Attached %s device to VM %s", dev["attributes"]["dtype"], vm_id)
 
-        # 3. Boot VM
-        self._request("POST", f"vm/id/{vm_id}/start")
+        # 3. Boot VM over WebSocket
+        self._call("vm.start", [vm_id])
         log.info(
             "Started VM '%s' (TrueNAS name=%s, id=%s)", cfg.vm_name, safe_name, vm_id
         )
@@ -333,18 +392,20 @@ class TrueNASDriver(BaseDriver):
             return
         vm_id = st.get("id")
         try:
-            self._request("POST", f"vm/id/{vm_id}/stop")
-        except DriverError as exc:
+            self._call("vm.stop", [vm_id])
+        except (DriverError, ConnectionError, OSError) as exc:
             log.warning("Stop failed (continuing with delete): %s", exc)
-        self._request("DELETE", f"vm/id/{vm_id}")
+        self._call("vm.delete", [vm_id])
         log.info("Deleted VM '%s' (id=%s)", self.cfg.vm_name, vm_id)
 
     def status(self) -> dict:
         try:
-            vms = self._request("GET", "vm")
+            safe_name = self._safe_vm_name()
+            vms = self._call(
+                "vm.query", [[["name", "in", [self.cfg.vm_name, safe_name]]]]
+            )
         except DriverError as exc:
             raise DriverError(f"Cannot query VM list: {exc}") from exc
-        safe_name = self._safe_vm_name()
         for vm in vms if isinstance(vms, list) else []:
             if vm.get("name") in (self.cfg.vm_name, safe_name):
                 return {

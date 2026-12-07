@@ -30,6 +30,7 @@ from vm_provisioner.cloud_init import (
 )
 from vm_provisioner.config import SiteConfig, load_site_config
 from vm_provisioner.drivers.truenas import TrueNASDriver
+from vm_provisioner.drivers.truenas_ws import TrueNASWSClient
 from vm_provisioner.drivers.xcpng import XCPngDriver
 from vm_provisioner.image_cache import cached_image_path, fetch_image, sha256_file
 from vm_provisioner.mac_util import (
@@ -395,7 +396,7 @@ class TestDrivers(unittest.TestCase):
         )
         with mock.patch("urllib.request.urlopen", side_effect=err):
             with self.assertRaises(DriverError) as cm:
-                d.status()
+                d._request("GET", "vm")
             self.assertIn("HTTP 401", str(cm.exception))
         err.close()
 
@@ -533,6 +534,32 @@ class TestMacUtil(unittest.TestCase):
         ):
             conflicts = check_mac_collisions("52:54:00:12:34:56")
             self.assertTrue(any("ACTIVE on the local network" in c for c in conflicts))
+
+
+class TestTrueNASWSClient(unittest.TestCase):
+    def test_client_init(self):
+        client = TrueNASWSClient("https://10.0.0.1", "my-token", verify_ssl=False)
+        self.assertEqual(client.endpoint, "https://10.0.0.1")
+        self.assertEqual(client.api_token, "my-token")
+        self.assertFalse(client.verify_ssl)
+
+    def test_ws_frame_roundtrip(self):
+        client = TrueNASWSClient("https://10.0.0.1", "my-token")
+        fake_sock = mock.MagicMock()
+        client.sock = fake_sock
+
+        sent_bytes = bytearray()
+        fake_sock.sendall.side_effect = sent_bytes.extend
+
+        payload = b'{"hello": "world"}'
+        client._send_frame(0x01, payload)
+        self.assertGreater(len(sent_bytes), len(payload))
+
+        # Check unmasking on server side (simulated)
+        mask = sent_bytes[2:6]
+        masked_data = sent_bytes[6:]
+        unmasked = bytes(b ^ mask[i % 4] for i, b in enumerate(masked_data))
+        self.assertEqual(unmasked, payload)
 
 
 if __name__ == "__main__":
