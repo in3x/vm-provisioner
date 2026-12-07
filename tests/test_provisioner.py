@@ -421,11 +421,11 @@ class TestCLI(unittest.TestCase):
         with (
             mock.patch(
                 "vm_provisioner.__main__.resolve_site",
-                side_effect=lambda s=None: resolve_site(s, self.tmp),
+                side_effect=lambda s=None, root=None: resolve_site(s, self.tmp),
             ),
             mock.patch(
                 "vm_provisioner.__main__.site_path",
-                side_effect=lambda s: site_path(s, self.tmp),
+                side_effect=lambda s, root=None: site_path(s, self.tmp),
             ),
         ):
             return self.m.main(argv)
@@ -443,11 +443,11 @@ class TestCLI(unittest.TestCase):
             mock.patch("vm_provisioner.__main__.get_driver") as gd,
             mock.patch(
                 "vm_provisioner.__main__.resolve_site",
-                side_effect=lambda s=None: resolve_site(s, self.tmp),
+                side_effect=lambda s=None, root=None: resolve_site(s, self.tmp),
             ),
             mock.patch(
                 "vm_provisioner.__main__.site_path",
-                side_effect=lambda s: site_path(s, self.tmp),
+                side_effect=lambda s, root=None: site_path(s, self.tmp),
             ),
         ):
             gd.return_value.status.return_value = {"state": "running", "id": 1}

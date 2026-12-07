@@ -37,7 +37,25 @@ SITE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
 def site_conf_dir(repo_root: Path | None = None) -> Path:
-    return (repo_root or REPO_ROOT) / "site-conf"
+    if repo_root is not None:
+        return repo_root / "site-conf"
+
+    # 1. Look in current working directory (e.g. running from ~/Projects/vm-provisioner)
+    cwd_conf = Path.cwd() / "site-conf"
+    if cwd_conf.is_dir():
+        return cwd_conf
+
+    # 2. Look in detected repo root
+    repo_conf = REPO_ROOT / "site-conf"
+    if repo_conf.is_dir():
+        return repo_conf
+
+    # 3. Look in user XDG config directory (~/.config/vm-provisioner/site-conf)
+    user_conf = Path.home() / ".config" / "vm-provisioner" / "site-conf"
+    if user_conf.is_dir():
+        return user_conf
+
+    return cwd_conf
 
 
 def list_sites(repo_root: Path | None = None) -> list[str]:

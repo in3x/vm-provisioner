@@ -43,17 +43,19 @@ fi
 # 2. Install artifacts
 mkdir -p "$BIN_DIR" "$DATA_DIR"
 rm -rf "$LIB_DIR"
-mkdir -p "$(dirname "$LIB_DIR")"
-cp -r "$REPO_ROOT/src" "$LIB_DIR/src"
+mkdir -p "$LIB_DIR"
+cp -r "$REPO_ROOT/src" "$LIB_DIR/"
 cp "$REPO_ROOT/dist/${PROJECT}.pyz" "$TARGET"
 chmod +x "$TARGET"
 
-# Config: link the canonical templates; site profiles stay in the repo.
-mkdir -p "$(dirname "$CONFIG_DIR")"
-if [[ -L "$CONFIG_DIR" || -e "$CONFIG_DIR" ]]; then
-    rm -rf "$CONFIG_DIR"
+# Config: link the canonical templates and site-conf for global execution
+mkdir -p "$CONFIG_DIR"
+rm -rf "$CONFIG_DIR/conf"
+ln -s "$REPO_ROOT/conf" "$CONFIG_DIR/conf"
+if [[ ! -e "$CONFIG_DIR/site-conf" && -d "$REPO_ROOT/site-conf" ]]; then
+    ln -s "$REPO_ROOT/site-conf" "$CONFIG_DIR/site-conf"
+    echo "[+] Linked site profiles: $CONFIG_DIR/site-conf -> $REPO_ROOT/site-conf"
 fi
-ln -s "$REPO_ROOT/conf" "$CONFIG_DIR"
 
 echo "[+] Installed $TARGET"
 echo "[+] Library copy at $LIB_DIR/src"

@@ -33,8 +33,11 @@ log = logging.getLogger("vm_provisioner")
 
 
 def _load(args: argparse.Namespace) -> tuple[str, object]:
-    site = resolve_site(args.site)
-    cfg = load_site_config(site_path(site), site)
+    custom_root = (
+        args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
+    )
+    site = resolve_site(args.site, custom_root)
+    cfg = load_site_config(site_path(site, custom_root), site)
     log.info(
         "Active site profile: %s (driver=%s, vm=%s)", site, cfg.driver, cfg.vm_name
     )
@@ -89,8 +92,11 @@ def cmd_render_iso(args: argparse.Namespace) -> int:
 
 
 def cmd_validate_site(args: argparse.Namespace) -> int:
-    site = resolve_site(args.site)
-    cfg = load_site_config(site_path(site), site)
+    custom_root = (
+        args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
+    )
+    site = resolve_site(args.site, custom_root)
+    cfg = load_site_config(site_path(site, custom_root), site)
     print(f"[+] site-conf/{site} is valid:")
     print(f"    driver={cfg.driver} endpoint={cfg.endpoint}")
     print(
@@ -112,6 +118,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("-v", "--verbose", action="store_true", help="DEBUG logging")
+    p.add_argument(
+        "--site-conf-dir",
+        type=Path,
+        help="Custom site-conf directory (default: site-conf/ or ~/.config/vm-provisioner/site-conf)",
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_site(sp: argparse.ArgumentParser) -> None:
