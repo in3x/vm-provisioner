@@ -99,6 +99,23 @@ class TrueNASDriver(BaseDriver):
     def _zvol_path(self) -> str:
         return f"{self.cfg.pool}/{self.cfg.dataset}/{self.cfg.vm_name}"
 
+    def check_mac_in_use(self, mac: str) -> str | None:
+        """Query TrueNAS VM devices to see if any VM already has this MAC assigned."""
+        try:
+            devices = self._request("GET", "vm/device")
+            if isinstance(devices, list):
+                target = mac.lower()
+                for dev in devices:
+                    if (
+                        dev.get("dtype") == "NIC"
+                        and dev.get("attributes", {}).get("mac", "").lower() == target
+                    ):
+                        vm_id = dev.get("vm")
+                        return f"TrueNAS VM ID {vm_id}"
+        except (DriverError, urllib.error.URLError, TimeoutError) as exc:
+            log.debug("TrueNAS check_mac_in_use query skipped: %s", exc)
+        return None
+
     def _vm_payload(self, iso_path: str) -> dict:
         return {
             "name": self.cfg.vm_name,

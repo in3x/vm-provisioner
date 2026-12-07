@@ -32,6 +32,13 @@ from vm_provisioner.config import SiteConfig, load_site_config
 from vm_provisioner.drivers.truenas import TrueNASDriver
 from vm_provisioner.drivers.xcpng import XCPngDriver
 from vm_provisioner.image_cache import cached_image_path, fetch_image, sha256_file
+from vm_provisioner.mac_util import (
+    check_mac_collisions,
+    generate_mac,
+    generate_unique_mac,
+    is_valid_mac,
+    normalize_mac,
+)
 from vm_provisioner.site_resolver import list_sites, resolve_site, site_path
 
 
@@ -70,7 +77,7 @@ name = "test-vm"
 vcpus = 2
 memory_mb = 4096
 disk_gb = 64
-mac_address = "02:11:22:33:44:55"
+mac_address = "{values.get("mac_address", "02:11:22:33:44:55")}"
 
 [network]
 mode = "static"
@@ -457,6 +464,59 @@ class TestCLI(unittest.TestCase):
     def test_bad_site_returns_1(self):
         with self.assertRaises(SystemExit):
             self._run(["validate-site", "ghost"])
+
+    def test_cli_generate_mac(self):
+        with mock.patch("sys.stdout"):
+            rc = self._run(["generate-mac"])
+            self.assertEqual(rc, 0)
+
+
+class TestMacUtil(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vmp-test-mac-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_generate_mac_valid_format(self):
+        mac = generate_mac()
+        self.assertTrue(is_valid_mac(mac))
+        self.assertTrue(mac.startswith("52:54:00:"))
+
+    def test_generate_mac_custom_prefix(self):
+        mac = generate_mac("02:aa:bb")
+        self.assertTrue(is_valid_mac(mac))
+        self.assertTrue(mac.startswith("02:aa:bb:"))
+
+    def test_normalize_mac(self):
+        self.assertEqual(normalize_mac("52-54-00-11-22-AA"), "52:54:00:11:22:aa")
+
+    def test_generate_unique_mac_avoids_collisions(self):
+        existing = {"52:54:00:00:00:01", "52:54:00:00:00:02"}
+        new_mac = generate_unique_mac(existing_macs=existing, prefix="52:54:00")
+        self.assertTrue(is_valid_mac(new_mac))
+        self.assertNotIn(new_mac, existing)
+
+    def test_check_mac_collisions_profile_conflict(self):
+        make_site_dir(self.tmp, "site-a", mac_address="52:54:00:11:22:33")
+        make_site_dir(self.tmp, "site-b", mac_address="52:54:00:11:22:33")
+        conflicts = check_mac_collisions(
+            "52:54:00:11:22:33", target_site="site-b", repo_root=self.tmp
+        )
+        self.assertTrue(any("Collision with site-conf/site-a" in c for c in conflicts))
+
+    def test_check_mac_collisions_clean(self):
+        make_site_dir(self.tmp, "site-a", mac_address="52:54:00:11:22:33")
+        conflicts = check_mac_collisions(
+            "52:54:00:99:88:77", target_site="site-b", repo_root=self.tmp
+        )
+        self.assertEqual(conflicts, [])
+
+    def test_check_mac_collisions_arp_conflict(self):
+        with mock.patch(
+            "vm_provisioner.mac_util.get_active_network_macs",
+            return_value={"52:54:00:12:34:56": "192.168.1.99"},
+        ):
+            conflicts = check_mac_collisions("52:54:00:12:34:56")
+            self.assertTrue(any("ACTIVE on the local network" in c for c in conflicts))
 
 
 if __name__ == "__main__":

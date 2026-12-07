@@ -107,6 +107,11 @@ Kernel interface naming is non-deterministic across hypervisors:
 
 By configuring Netplan v2 to match on hardware MAC address (`match: { macaddress: "..." }`) and rename the matched interface to `eth0`, the exact same Cloud-Init ISO runs unmodified across every hypervisor backend.
 
+### MAC Collision Prevention & Storage Decoupling
+1. **Dynamic MAC Generation**: Every site profile is assigned a unique `52:54:00:xx:xx:xx` address upon creation via `admin/site-profile.sh` or `vm-provisioner generate-mac`.
+2. **Multi-Source Collision Probing**: During `validate-site` and `create`, the engine checks other site profiles, the local subnet's ARP/neighbor table (`/proc/net/arp`, `ip neigh`), and the hypervisor's registered VM hardware.
+3. **Decoupled Storage Mounts**: Guest storage mounts (e.g. NFS shares) are optional and intentionally left empty initially (`entries = []`). SSH public keys provide immediate administrative access, and `nfs-common` is pre-installed in the guest, allowing the operator to inspect and mount storage targets manually or via orchestrator once inside the VM.
+
 ---
 
 ## 3. Account & Credential Separation Architecture

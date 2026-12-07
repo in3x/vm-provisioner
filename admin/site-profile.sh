@@ -102,6 +102,17 @@ create_profile() {
         cp "$tpl" "$dest/"
         echo "[+] Initialized: $dest/$(basename "$tpl")"
     done
+    # Generate a fresh, unique MAC address and personalize the VM name
+    local new_mac
+    new_mac=$(PYTHONPATH="$REPO_ROOT/src" python3 -m vm_provisioner generate-mac 2>/dev/null || python3 -c 'import secrets; print("52:54:00:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(3)))')
+    if [[ -n "$new_mac" && -f "$dest/$PROFILE_CONF" ]]; then
+        sed -i "s/^mac_address = .*/mac_address = \"$new_mac\"/" "$dest/$PROFILE_CONF"
+        echo "[+] Assigned unique MAC: $new_mac"
+    fi
+    if [[ -f "$dest/$PROFILE_CONF" ]]; then
+        sed -i "s/^name = \"backup-vm\"/name = \"$site\"/" "$dest/$PROFILE_CONF"
+    fi
+
     # Placeholder for the secret API token; operator fills it in, chmod 600.
     if [[ ! -f "$dest/api-token" ]]; then
         printf 'REPLACE_WITH_TRUENAS_API_TOKEN\n' > "$dest/api-token"

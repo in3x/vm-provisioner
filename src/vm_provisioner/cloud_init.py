@@ -94,16 +94,16 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     ssh_keys = _yaml_list(cfg.ssh_keys, 6) if cfg.ssh_keys else "      []"
 
     if cfg.mounts:
-        mount_lines = []
+        mount_lines = ["mounts:"]
         for m in cfg.mounts:
             src = m.get("source", "")
             tgt = m.get("target", "")
             fstype = m.get("fstype", "nfs")
             opts = m.get("options", "defaults,_netdev")
-            mount_lines.append(f"      - [{src}, {tgt}, {fstype}, {opts}]")
-        mounts = "\n".join(mount_lines)
+            mount_lines.append(f"  - [{src}, {tgt}, {fstype}, {opts}]")
+        mounts_block = "\n".join(mount_lines)
     else:
-        mounts = "  []"
+        mounts_block = "# mounts: none configured initially (set up post-provisioning)"
 
     firewall_cmds = []
     if cfg.enable_firewall:
@@ -122,7 +122,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         packages=packages,
         ssh_keys=ssh_keys,
         ssh_pwauth="true" if not cfg.disable_password_auth else "false",
-        mounts=mounts,
+        mounts_block=mounts_block,
         firewall_cmds="\n".join(firewall_cmds),
         hardening_cmds="\n".join(hardening_cmds),
     )

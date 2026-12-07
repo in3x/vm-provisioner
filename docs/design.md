@@ -68,7 +68,7 @@ The guest operating system is configured using Cloud-Init's `NoCloud` datasource
    - Creation of the default unprivileged administrative user `admin` with passwordless sudo.
    - Injection of SSH authorized public keys.
    - Disable password-based SSH authentication (`ssh_pwauth: false`).
-   - Configuration of remote storage mounts (e.g. NFS shares).
+   - Remote storage mounts are optional (`entries = []` by default); `nfs-common` is pre-installed so storage mounts can be configured flexibly post-provisioning once storage exports are verified inside the machine.
    - Post-boot hardening commands via `runcmd`.
 2. **`meta-data`**:
    - `instance-id`: Deterministically set to `vm-provisioner-<site>-<vm_name>`.
@@ -77,20 +77,27 @@ The guest operating system is configured using Cloud-Init's `NoCloud` datasource
    - Netplan v2 configuration matching the physical MAC address of the virtual NIC.
    - Static IP address, subnet CIDR, default gateway, and DNS servers (or DHCP toggle).
 
-### ISO Construction
-The three seed files are written to a temporary staging directory and packed into an ISO 9660 filesystem:
-```bash
-xorriso -as genisoimage \
-    -output site-conf/<site>/artifacts/cidata.iso \
-    -volid cidata \
-    -joliet -rock \
-    <staging-dir>
-```
-The volume label **must strictly be `cidata`**; this is the identifier Cloud-Init searches for across all CD-ROM and block devices during the early boot sequence.
+---
+
+## 4. MAC Address Lifecycle & Multi-Tier Collision Detection
+
+To prevent IP/MAC duplicate address conflicts across hypervisors and local subnets:
+
+### 1. MAC Generation Standard
+- Virtual MAC addresses default to the standard KVM/QEMU OUI prefix `52:54:00` (or `02:xx:xx` locally administered unicast).
+- `admin/site-profile.sh <site>` calls `vm_provisioner.mac_util.generate_unique_mac()` upon profile creation, auto-assigning a collision-free address into `site-conf/<site>/vm-provisioner.conf`.
+- Standalone CLI command: `vm-provisioner generate-mac [--prefix PREFIX]`.
+
+### 2. Multi-Tier Collision Verification
+Before provisioning begins (`vm-provisioner create` and `validate-site`), the engine conducts four pre-flight collision checks:
+1. **Cross-Profile Collision**: Verifies that no other profile in `site-conf/` shares this MAC address.
+2. **Local Network ARP Cache**: Reads `/proc/net/arp` and `ip neigh` to ensure the candidate MAC is not currently active on the local subnet.
+3. **Static IP Probing**: If a static IP is configured, pings the target address to check if another device is already answering with a different MAC.
+4. **Hypervisor Hardware Check**: Queries the TrueNAS SCALE API (`GET /api/v2.0/vm/device`) to verify that no existing virtual machine already has the candidate MAC bound to its virtual NIC.
 
 ---
 
-## 4. Hypervisor Driver Lifecycle Contract
+## 5. Hypervisor Driver Lifecycle Contract
 
 All hypervisor backends implement the `BaseDriver` abstract base class:
 

@@ -27,6 +27,7 @@ from .base_driver import DriverError, get_driver
 from .cloud_init import build_cidata_iso, render_all
 from .config import load_site_config
 from .image_cache import fetch_image
+from .mac_util import check_mac_collisions, generate_unique_mac
 from .site_resolver import resolve_site, site_path
 
 log = logging.getLogger("vm_provisioner")
@@ -45,11 +46,36 @@ def _load(args: argparse.Namespace) -> tuple[str, object]:
 
 
 def cmd_create(args: argparse.Namespace) -> int:
-    _site, cfg = _load(args)
+    site, cfg = _load(args)
+    custom_root = (
+        args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
+    )
+    driver = get_driver(cfg)
+
+    # Pre-flight MAC collision check
+    conflicts = check_mac_collisions(
+        cfg.mac_address,
+        target_site=site,
+        target_ip=cfg.ip if cfg.net_mode == "static" else None,
+        repo_root=custom_root,
+        driver=driver,
+    )
+    if conflicts:
+        print("[-] MAC address conflicts detected:", file=sys.stderr)
+        for c in conflicts:
+            print(f"    - {c}", file=sys.stderr)
+        if not getattr(args, "force", False):
+            print(
+                "    Aborting provisioning to prevent network collisions. "
+                "Use --force to bypass, or run: vm-provisioner generate-mac",
+                file=sys.stderr,
+            )
+            return 1
+        print("[!] Bypassing MAC conflicts due to --force flag.", file=sys.stderr)
+
     out_dir = Path(args.output_dir) if args.output_dir else cfg.path / "artifacts"
     iso = build_cidata_iso(cfg, out_dir / "cidata.iso")
     image = fetch_image(cfg.image_url, cfg.image_sha256)
-    driver = get_driver(cfg)
     result = driver.create_vm(iso, image)
     print(f"[+] VM created: {result}")
     if args.wait:
@@ -108,6 +134,30 @@ def cmd_validate_site(args: argparse.Namespace) -> int:
         f"    network mode={cfg.net_mode} ip={cfg.ip or '-'} gateway={cfg.gateway or '-'}"
     )
     print(f"    api-token: {'set' if cfg.api_token else 'MISSING'}")
+
+    conflicts = check_mac_collisions(
+        cfg.mac_address,
+        target_site=site,
+        target_ip=cfg.ip if cfg.net_mode == "static" else None,
+        repo_root=custom_root,
+    )
+    if conflicts:
+        print("[!] MAC Address Conflicts / Warnings:")
+        for c in conflicts:
+            print(f"    - {c}")
+    else:
+        print(
+            f"[+] MAC address {cfg.mac_address} is verified unique (no collisions detected)."
+        )
+    return 0
+
+
+def cmd_generate_mac(args: argparse.Namespace) -> int:
+    custom_root = (
+        args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
+    )
+    mac = generate_unique_mac(prefix=args.prefix, repo_root=custom_root)
+    print(mac)
     return 0
 
 
@@ -145,6 +195,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=600,
         help="Seconds to wait for SSH with --wait",
     )
+    sp.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass pre-flight MAC collision check warnings",
+    )
     sp.set_defaults(func=cmd_create)
 
     sp = sub.add_parser("destroy", help="Stop and remove the VM for SITE")
@@ -174,6 +229,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("validate-site", help="Validate site-conf/<SITE> only")
     add_site(sp)
     sp.set_defaults(func=cmd_validate_site)
+
+    sp = sub.add_parser(
+        "generate-mac",
+        help="Generate a unique MAC address and check against existing profiles & network",
+    )
+    sp.add_argument(
+        "--prefix",
+        default="52:54:00",
+        help="MAC address prefix (default: 52:54:00)",
+    )
+    sp.set_defaults(func=cmd_generate_mac)
 
     return p
 

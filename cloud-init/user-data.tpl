@@ -23,8 +23,7 @@ users:
 ssh:
   pwauth: {ssh_pwauth}
 
-mounts:
-{mounts}
+{mounts_block}
 
 runcmd:
   - systemctl enable --now ssh

@@ -42,6 +42,10 @@ class BaseDriver(abc.ABC):
     def wait_for_ssh(self, timeout_sec: int = 600, poll_sec: int = 10) -> bool:
         """Block until the guest answers SSH; return True on success."""
 
+    def check_mac_in_use(self, mac: str) -> str | None:
+        """Return identifier of existing VM using this MAC on hypervisor, or None."""
+        return None
+
 
 def get_driver(cfg: SiteConfig) -> BaseDriver:
     """Instantiate the driver named by the site profile."""
