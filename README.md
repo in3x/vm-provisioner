@@ -39,8 +39,9 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
 - **10% pluggable driver layer — `src/vm_provisioner/drivers/`.**
   `base_driver.py` defines the lifecycle contract (`create_vm`, `destroy_vm`,
   `status`, `wait_for_ssh`). `truenas.py` provisions on TrueNAS SCALE via
-  REST API v2.0 (zvol + VM + ISO + NIC/MAC + boot). `xcpng.py` provides an
-  interface-ready stub for future XCP-ng XenAPI integration.
+  the supported WebSocket JSON-RPC 2.0 API at `/websocket` (zvol + VM + ISO +
+  NIC/MAC + boot), completely avoiding the deprecated REST API. `xcpng.py`
+  provides an interface-ready stub for future XCP-ng XenAPI integration.
 - **Cross-hypervisor networking & collision prevention:**
   `cloud-init/network-config.tpl` matches NICs by **MAC address**
   (`match: { macaddress: "..." }`) in Netplan v2 — never by kernel interface name

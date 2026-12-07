@@ -16,7 +16,7 @@ flowchart TD
     end
 
     subgraph Tier2 [Tier 2: TrueNAS SCALE Node]
-        TN_API[REST API v2.0 - /api/v2.0]
+        TN_API[WebSocket API - /websocket]
         TN_ZFS[ZFS Storage Pool - tank/vms]
         TN_KVM[KVM Hypervisor]
     end
@@ -36,7 +36,7 @@ flowchart TD
     WSL --> ZipApp
     ZipApp --> SiteConf
     ZipApp --> LocalCache
-    ZipApp -->|HTTPS REST API / Bearer Token| TN_API
+    ZipApp -->|WebSocket JSON-RPC 2.0 / Bearer Auth| TN_API
     ZipApp -.->|Future xe / XenAPI| XCP_Master
     TN_API --> TN_ZFS
     TN_API --> TN_KVM
