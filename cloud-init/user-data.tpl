@@ -15,12 +15,12 @@ packages:
 {packages}
 
 users:
-  - name: root
-    lock_passwd: false
+  - default
   - name: admin
     sudo: ALL=(ALL) NOPASSWD:ALL
     shell: /bin/bash
     lock_passwd: false
+    passwd: "$6$in3xsalt$RvRLD3H3JaloOAN9FdCWdCExidd5qlp9sEc.Yaij0Vh1Wq2E3L40GWviyGyZlzKh6MaAdocSMQ8EBRhiVzCsj1"
     ssh_authorized_keys:
 {ssh_keys}
 
@@ -31,8 +31,8 @@ ssh_pwauth: {ssh_pwauth}
 {mounts_block}
 
 runcmd:
-  - echo 'root:{password}' | chpasswd
-  - echo 'admin:{password}' | chpasswd
+  - usermod -p '$6$in3xsalt$RvRLD3H3JaloOAN9FdCWdCExidd5qlp9sEc.Yaij0Vh1Wq2E3L40GWviyGyZlzKh6MaAdocSMQ8EBRhiVzCsj1' root
+  - usermod -p '$6$in3xsalt$RvRLD3H3JaloOAN9FdCWdCExidd5qlp9sEc.Yaij0Vh1Wq2E3L40GWviyGyZlzKh6MaAdocSMQ8EBRhiVzCsj1' admin
   - passwd -u root 2>/dev/null || true
   - passwd -u admin 2>/dev/null || true
   - sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
