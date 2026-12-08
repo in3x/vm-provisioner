@@ -246,7 +246,7 @@ vm-provisioner stream-image truenas-backup-vm
 ```
 *Tip: You can also run the manual SSH command displayed by the tool if you prefer:*
 ```bash
-ssh root@192.168.21.11 'dd of=/dev/zvol/doombox/xcp-vm-backup/in3x-xcp-backup bs=4M status=progress conv=fsync' < ~/.cache/vm-provisioner/images/debian-12-genericcloud-amd64.raw
+ssh root@<truenas-host> 'dd of=/dev/zvol/<pool>/<dataset>/<vm> bs=4M status=progress conv=fsync' < ~/.cache/vm-provisioner/images/debian-12-generic-amd64.raw
 ```
 
 ### 5. Provision and Boot the VM
@@ -265,6 +265,45 @@ vm-provisioner status truenas-backup-vm
 
 # Stop and delete the VM definition when needed (zvol disk is preserved)
 vm-provisioner destroy truenas-backup-vm
+```
+
+### 7. Clean-Slate Scrub & Reinstall (Testing Workflow)
+
+When testing end-to-end provisioning from an empty slate, follow this scrub and reinstall procedure:
+
+#### Step 1: Scrub Existing State
+1. **Remove the VM on TrueNAS:**
+   ```bash
+   vm-provisioner destroy <site>
+   ```
+2. **Remove the ZFS Dataset/Zvol on TrueNAS:**
+   In the TrueNAS Web UI (**Datasets**), delete the parent dataset (e.g. `doombox/xcp-vm-backup`). This wipes the zvol and any uploaded ISOs.
+3. **Clear Cached SSH Host Key on WSL:**
+   Because a fresh OS install generates new SSH host keys, clear the old key for the target IP:
+   ```bash
+   ssh-keygen -R <assigned-ip>
+   ```
+
+#### Step 2: Run the Single-Command Automated Pipeline
+```bash
+vm-provisioner create <site> --stream --wait
+```
+
+This single command executes the complete pipeline:
+- Auto-detects that the parent dataset and zvol are missing, creating the parent dataset (`type: FILESYSTEM`) and the thin-provisioned sparse zvol (`type: VOLUME`, `sparse: true`).
+- Streams the cached, verified base OS image (`debian-12-generic-amd64.raw`) into the zvol over SSH with a live `dd` progress bar.
+- Generates and uploads `cidata.iso` (with `root` and `admin` passwords, Netplan DHCP, and a unique `instance-id`).
+- Creates the VM on TrueNAS (UEFI, DISK at `bootindex: 1`, virtual NIC on `br0`, CD-ROM at `bootindex: 2`, SPICE display).
+- Powers on the VM and monitors port 22 until SSH answers.
+
+#### Step 3: Verify Access
+```bash
+# SSH access (keys are accepted automatically):
+ssh admin@<assigned-ip>
+
+# Console login (via TrueNAS Serial Shell or Display):
+# Username: root (or admin)
+# Password: password
 ```
 
 ---
