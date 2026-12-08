@@ -273,6 +273,20 @@ class TrueNASDriver(BaseDriver):
             log.info("Created %s zvol %s (%d GiB ceiling)", mode, zvol, cfg.disk_gb)
         return zvol
 
+    def _is_zvol_empty(self, zvol: str) -> bool:
+        """Return True if zvol is empty/unwritten (only initial ZFS metadata)."""
+        try:
+            ds = self._call("pool.dataset.query", [[["id", "=", zvol]]])
+            if ds and isinstance(ds, list):
+                p = ds[0]
+                parsed_bytes = p.get("used", {}).get("parsed", 0)
+                # An unwritten sparse zvol has ~56 KiB metadata.
+                # A written OS image occupies > 500 MiB.
+                return int(parsed_bytes) < 100 * 1024 * 1024
+        except (DriverError, ConnectionError, OSError) as exc:
+            log.debug("Check zvol size failed: %s", exc)
+        return False
+
     def stream_image(self, image: Path) -> None:
         """Stream the verified raw cloud image to the TrueNAS zvol over SSH."""
         import subprocess
@@ -398,14 +412,13 @@ class TrueNASDriver(BaseDriver):
         zvol = self._ensure_zvol()
         dataset = f"{cfg.pool}/{cfg.dataset}"
 
-        stream_cmd = self.image_stream_command(image)
-        log.info(
-            "Base image %s (verified) must be streamed into /dev/zvol/%s "
-            "before first boot. Example command:\n    %s",
-            image,
-            zvol,
-            stream_cmd,
-        )
+        # If the zvol was just created or scrubbed (<100MB), automatically stream the base image
+        if self._is_zvol_empty(zvol):
+            log.info(
+                "Target zvol %s is empty/unwritten. Automatically streaming base OS image before boot...",
+                zvol,
+            )
+            self.stream_image(image)
 
         iso_name = cidata_iso.name
         iso_dest = f"/mnt/{dataset}/{iso_name}"

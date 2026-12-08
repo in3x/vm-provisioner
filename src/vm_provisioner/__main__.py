@@ -92,39 +92,9 @@ def cmd_create(args: argparse.Namespace) -> int:
     iso = build_cidata_iso(cfg, out_dir / "cidata.iso")
     image = fetch_image(cfg.image_url, cfg.image_sha256)
 
-    # Prompt or auto-stream base OS image before VM start
-    if hasattr(driver, "stream_image_command") and hasattr(driver, "stream_image"):
-        stream_cmd = driver.image_stream_command(image)
-        if getattr(args, "stream", False):
-            driver.stream_image(image)
-        elif sys.stdin.isatty() and not getattr(args, "no_stream", False):
-            print("\n" + "=" * 68)
-            print(" [ACTION REQUIRED] Stream Base OS Image to TrueNAS Zvol")
-            print("=" * 68)
-            print(f" Target ZFS zvol : /dev/zvol/{driver._zvol_path()}")
-            print(f" Local OS image  : {image}")
-            print(f" Streaming cmd   : {stream_cmd}")
-            print("=" * 68)
-            try:
-                ans = (
-                    input(
-                        "Stream image to TrueNAS over SSH now? [Y/n/already-streamed]: "
-                    )
-                    .strip()
-                    .lower()
-                )
-            except (EOFError, KeyboardInterrupt):
-                ans = "n"
-            if ans in ("", "y", "yes"):
-                driver.stream_image(image)
-            elif ans in ("already-streamed", "already", "done", "skip"):
-                log.info("Proceeding with VM start (image stream confirmed by user).")
-            else:
-                print(
-                    "[-] Aborted. Stream the image before starting the VM, or run with --no-stream.",
-                    file=sys.stderr,
-                )
-                return 1
+    # Force re-stream if explicitly requested via --stream
+    if getattr(args, "stream", False) and hasattr(driver, "stream_image"):
+        driver.stream_image(image)
 
     result = driver.create_vm(iso, image)
     print(f"[+] VM created: {result}")
