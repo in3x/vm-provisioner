@@ -26,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from ..base_driver import BaseDriver, DriverError
 from ..config import SiteConfig
@@ -35,14 +36,17 @@ log = logging.getLogger(__name__)
 
 
 class TrueNASDriver(BaseDriver):
-    name = "truenas"
+    name: str = "truenas"
+    _base: str
+    _ctx: ssl.SSLContext
+    _ws: TrueNASWSClient | None
 
     def __init__(self, cfg: SiteConfig) -> None:
         super().__init__(cfg)
         if not cfg.api_token:
             raise DriverError(
                 f"site-conf/{cfg.site}/api-token is empty; create a TrueNAS API key "
-                "(System > API Keys) and store it there with chmod 600"
+                + "(System > API Keys) and store it there with chmod 600"
             )
         parsed = urllib.parse.urlparse(cfg.endpoint)
         scheme = parsed.scheme if parsed.scheme in ("http", "https") else "https"
@@ -52,31 +56,36 @@ class TrueNASDriver(BaseDriver):
         if not cfg.verify_ssl:
             log.warning(
                 "SECURITY WARNING: SSL verification is disabled for %s. "
-                "API traffic to TrueNAS is vulnerable to MITM attacks.",
+                + "API traffic to TrueNAS is vulnerable to MITM attacks.",
                 cfg.endpoint,
             )
             self._ctx.check_hostname = False
             self._ctx.verify_mode = ssl.CERT_NONE
-        self._ws: TrueNASWSClient | None = None
+        self._ws = None
 
-    def _call(self, method: str, params: list | None = None) -> object:
+    def _call(self, method: str, params: list[Any] | None = None) -> Any:
         """Call a TrueNAS method over WebSocket JSON-RPC (or REST mock fallback)."""
         # Backward compatibility with unit tests that mock _request directly
-        if (
-            hasattr(self, "_request")
-            and getattr(self._request, "__class__", None).__name__ == "MagicMock"
-        ):
+        mock_cls = getattr(getattr(self, "_request", None), "__class__", None)
+        if mock_cls and mock_cls.__name__ == "MagicMock":
             if method == "vm.query":
                 return self._request("GET", "vm")
             elif method == "pool.dataset.query":
-                return [{"id": params[0][0][2]}] if params else []
-            elif method == "vm.create":
+                if (
+                    params
+                    and len(params) > 0
+                    and len(params[0]) > 0
+                    and len(params[0][0]) > 2
+                ):
+                    return [{"id": params[0][0][2]}]
+                return []
+            elif method == "vm.create" and params:
                 return self._request("POST", "vm", params[0])
-            elif method == "vm.device.create":
+            elif method == "vm.device.create" and params:
                 return self._request("POST", "vm/device", params[0])
-            elif method == "vm.start":
+            elif method == "vm.start" and params:
                 return self._request("POST", f"vm/id/{params[0]}/start")
-            elif method == "vm.delete":
+            elif method == "vm.delete" and params:
                 return self._request("DELETE", f"vm/id/{params[0]}")
             elif method == "vm.device.query":
                 return []
@@ -126,9 +135,9 @@ class TrueNASDriver(BaseDriver):
         self,
         method: str,
         path: str,
-        payload: dict | None = None,
+        payload: dict[str, Any] | None = None,
         timeout: int | None = None,
-    ) -> object:
+    ) -> Any:
         url = f"{self._base}/{path.lstrip('/')}"
         data = None
         headers = {
@@ -222,7 +231,7 @@ class TrueNASDriver(BaseDriver):
             log.debug("TrueNAS check_mac_in_use query skipped: %s", exc)
         return None
 
-    def _vm_payload(self, iso_path: str) -> dict:
+    def _vm_payload(self, iso_path: str) -> dict[str, Any]:
         return {
             "name": self._safe_vm_name(),
             "vcpus": self.cfg.vcpus,
@@ -395,7 +404,7 @@ class TrueNASDriver(BaseDriver):
         return None
 
     # ------------------------------------------------------------- lifecycle
-    def create_vm(self, cidata_iso: Path, image: Path) -> dict:
+    def create_vm(self, cidata_iso: Path, image: Path) -> dict[str, Any]:
         cfg = self.cfg
         existing = self.status()
         if existing["state"] != "absent":
@@ -458,7 +467,7 @@ class TrueNASDriver(BaseDriver):
                 "VM may not have network/internet access."
             )
 
-        devices = [
+        devices: list[dict[str, Any]] = [
             {
                 "vm": vm_id,
                 "order": 1000,
@@ -516,7 +525,7 @@ class TrueNASDriver(BaseDriver):
         self._call("vm.delete", [vm_id])
         log.info("Deleted VM '%s' (id=%s)", self.cfg.vm_name, vm_id)
 
-    def status(self) -> dict:
+    def status(self) -> dict[str, Any]:
         try:
             safe_name = self._safe_vm_name()
             vms = self._call(

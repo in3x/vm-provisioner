@@ -23,9 +23,10 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .base_driver import DriverError, get_driver
+from .base_driver import DriverError
 from .cloud_init import build_cidata_iso, render_all
-from .config import load_site_config
+from .config import SiteConfig, load_site_config
+from .drivers import get_driver
 from .image_cache import fetch_image, lookup_upstream_hash
 from .mac_util import check_mac_collisions, generate_unique_mac
 from .site_resolver import resolve_site, site_path
@@ -33,7 +34,7 @@ from .site_resolver import resolve_site, site_path
 log = logging.getLogger("vm_provisioner")
 
 
-def _load(args: argparse.Namespace) -> tuple[str, object]:
+def _load(args: argparse.Namespace) -> tuple[str, SiteConfig]:
     custom_root = (
         args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
     )

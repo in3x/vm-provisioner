@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import abc
 from pathlib import Path
+from typing import Any
 
 from .config import SiteConfig
 
@@ -20,14 +21,14 @@ class DriverError(RuntimeError):
 class BaseDriver(abc.ABC):
     """Lifecycle contract every hypervisor driver must implement."""
 
-    #: short identifier matched against SiteConfig.driver
     name: str = "base"
+    cfg: SiteConfig
 
     def __init__(self, cfg: SiteConfig) -> None:
         self.cfg = cfg
 
     @abc.abstractmethod
-    def create_vm(self, cidata_iso: Path, image: Path) -> dict:
+    def create_vm(self, cidata_iso: Path, image: Path) -> dict[str, Any]:
         """Create disk, upload/attach ISO and base image, configure NIC, boot."""
 
     @abc.abstractmethod
@@ -35,7 +36,7 @@ class BaseDriver(abc.ABC):
         """Stop and remove the VM and its disk (idempotent)."""
 
     @abc.abstractmethod
-    def status(self) -> dict:
+    def status(self) -> dict[str, Any]:
         """Return {'state': 'running'|'stopped'|'absent', ...}."""
 
     @abc.abstractmethod
@@ -44,20 +45,14 @@ class BaseDriver(abc.ABC):
 
     def check_mac_in_use(self, mac: str) -> str | None:
         """Return identifier of existing VM using this MAC on hypervisor, or None."""
+        _ = mac
         return None
 
+    def stream_image(self, image: Path) -> None:
+        """Stream verified image to hypervisor volume (optional)."""
+        _ = image
 
-def get_driver(cfg: SiteConfig) -> BaseDriver:
-    """Instantiate the driver named by the site profile."""
-    from .drivers import truenas, xcpng
-
-    drivers = {
-        truenas.TrueNASDriver.name: truenas.TrueNASDriver,
-        xcpng.XCPngDriver.name: xcpng.XCPngDriver,
-    }
-    cls = drivers.get(cfg.driver)
-    if cls is None:
-        raise DriverError(
-            f"Unknown driver '{cfg.driver}'. Available: {', '.join(sorted(drivers))}"
-        )
-    return cls(cfg)
+    def image_stream_command(self, image: Path) -> str:
+        """Return the command to stream the image to hypervisor (optional)."""
+        _ = image
+        return ""

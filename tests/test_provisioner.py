@@ -22,13 +22,14 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from vm_provisioner.base_driver import DriverError, get_driver
+from vm_provisioner.base_driver import DriverError
 from vm_provisioner.cloud_init import (
     build_cidata_iso,
     render_all,
     render_network_config,
 )
 from vm_provisioner.config import SiteConfig, load_site_config
+from vm_provisioner.drivers import get_driver
 from vm_provisioner.drivers.truenas import TrueNASDriver
 from vm_provisioner.drivers.truenas_ws import TrueNASWSClient
 from vm_provisioner.drivers.xcpng import XCPngDriver
@@ -393,15 +394,17 @@ class TestDrivers(unittest.TestCase):
                 d.create_vm(Path("/tmp/cidata.iso"), Path("/tmp/img.raw"))
 
     def test_truenas_http_error_wrapped(self):
+        import email.message
         import io
 
         d = TrueNASDriver(self.cfg)
         fp = io.BytesIO(b'{"msg": "bad token"}')
+        hdrs = email.message.Message()
         err = urllib.error.HTTPError(
             "https://x/api",
             401,
             "Unauthorized",
-            {},
+            hdrs,
             fp,
         )
         with mock.patch("urllib.request.urlopen", side_effect=err):
