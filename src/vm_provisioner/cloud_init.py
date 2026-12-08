@@ -60,9 +60,13 @@ def _yaml_list(items: list[str], indent: int) -> str:
 
 def render_network_config(cfg: SiteConfig, template: str) -> str:
     if cfg.net_mode == "static":
+        ip_addr = cfg.ip
+        if "/" not in ip_addr:
+            cidr_val = cfg.cidr or "24"
+            ip_addr = f"{ip_addr}/{cidr_val}"
         parts = [
             "      dhcp4: false",
-            f"      addresses: [{cfg.ip}/{cfg.cidr}]",
+            f"      addresses: [{ip_addr}]",
         ]
         if cfg.gateway:
             parts.extend(

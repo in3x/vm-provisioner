@@ -159,7 +159,7 @@ def load_site_config(site_dir: Path, site_name: str) -> SiteConfig:
         mac_address=str(vm.get("mac_address", "")).lower(),
         net_mode=str(net.get("mode", "dhcp")),
         ip=str(net.get("ip", "")),
-        cidr=str(net.get("cidr", "24")),
+        cidr=str(net.get("cidr", "")).strip().lstrip("/"),
         gateway=str(net.get("gateway", "")),
         dns=[str(d) for d in net.get("dns", [])],
         nic_attach=str(net.get("nic_attach", "")).strip(),
