@@ -141,6 +141,30 @@ When `vm-provisioner create` runs, it automatically creates the zvol `/dev/zvol/
    - **User**: `vm-provisioner`
    - Click **Save** and copy the generated token immediately.
 
+### 4. Linux Bridge (`br0`) Setup via Console (Critical for VM Networking)
+
+To allow VMs to access the LAN, reach the internet, and communicate with TrueNAS directly (e.g. for NFS mounts), a Linux Bridge (`br0`) must be configured on TrueNAS.
+
+> **Operational Warning**: Setting up the bridge through the TrueNAS Web UI often fails or rolls back because modifying the physical interface you are connected through triggers an HTTP session disconnect during TrueNAS's 60-second test window.
+>
+> **The Reliable Method: Configure from the TrueNAS Console Setup Menu**:
+>
+> 1. Connect to the TrueNAS **Physical Console**, IPMI, or local console screen.
+> 2. From the TrueNAS Console Setup Menu, select:
+>    ```text
+>    1) Configure Network Interfaces
+>    ```
+> 3. Edit your physical interface (e.g. `enp1s0`):
+>    - Remove all IP addresses / uncheck DHCP so it has no IP configuration.
+> 4. Select **Add Interface**:
+>    - **Type**: `Bridge`
+>    - **Name**: `br0`
+>    - **Bridge Members**: Select your physical interface (`enp1s0`)
+>    - **IP Configuration**: Configure DHCP or set static IP (e.g. `192.168.21.12/24` with default gateway `192.168.21.1`)
+> 5. Commit and save the network settings.
+> 
+> Because this is executed from the console, the bridge starts and sticks permanently without rolling back. `vm-provisioner` automatically detects `br0` and binds virtual NICs to it.
+
 ---
 
 ## Quickstart: Provision a TrueNAS VM

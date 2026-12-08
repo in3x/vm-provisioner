@@ -111,6 +111,7 @@ By configuring Netplan v2 to match on hardware MAC address (`match: { macaddress
 1. **Dynamic MAC Generation**: Every site profile is assigned a unique `52:54:00:xx:xx:xx` address upon creation via `admin/site-profile.sh` or `vm-provisioner generate-mac`.
 2. **Multi-Source Collision Probing**: During `validate-site` and `create`, the engine checks other site profiles, the local subnet's ARP/neighbor table (`/proc/net/arp`, `ip neigh`), and the hypervisor's registered VM hardware.
 3. **Decoupled Storage Mounts**: Guest storage mounts (e.g. NFS shares) are optional and intentionally left empty initially (`entries = []`). SSH public keys provide immediate administrative access, and `nfs-common` is pre-installed in the guest, allowing the operator to inspect and mount storage targets manually or via orchestrator once inside the VM.
+4. **Host Bridge Provisioning (Console Menu)**: TrueNAS SCALE hypervisor networking requires a Linux bridge (`br0`) containing the physical uplink port (`enp1s0`). Because configuring bridges in the TrueNAS Web UI causes temporary disconnection and automatic rollback, the bridge should be created via the **Console Setup Menu (`1) Configure Network Interfaces`)** on the TrueNAS machine.
 
 ---
 
