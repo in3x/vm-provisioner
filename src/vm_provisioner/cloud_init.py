@@ -117,6 +117,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     firewall_cmds = []
     if cfg.enable_firewall:
         firewall_cmds.append("  - ufw allow OpenSSH")
+        firewall_cmds.append("  - ufw logging low")
         firewall_cmds.append("  - ufw --force enable")
     hardening_cmds = []
     if cfg.disable_password_auth:
