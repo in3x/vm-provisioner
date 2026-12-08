@@ -91,10 +91,12 @@ def render_network_config(cfg: SiteConfig, template: str) -> str:
 
 def render_user_data(cfg: SiteConfig, template: str) -> str:
     if cfg.packages:
+        package_update = "true"
         packages_block = "packages:\n" + _yaml_list(cfg.packages, 0)
     else:
+        package_update = "false"
         packages_block = (
-            "# packages: none on initial boot (deferred to application setup)"
+            "# packages: none requested on initial boot (deferred to application setup)"
         )
     ssh_keys = _yaml_list(cfg.ssh_keys, 6) if cfg.ssh_keys else "      []"
 
@@ -140,6 +142,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
 
     return template.format(
         hostname=cfg.hostname,
+        package_update=package_update,
         packages_block=packages_block,
         ssh_keys=ssh_keys,
         chpasswd_block=chpasswd_block,

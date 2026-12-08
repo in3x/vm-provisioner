@@ -10,7 +10,7 @@ hostname: {hostname}
 preserve_hostname: false
 
 disable_root: false
-package_update: false
+package_update: {package_update}
 package_upgrade: false
 package_reboot_if_required: false
 
