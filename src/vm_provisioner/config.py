@@ -98,6 +98,7 @@ class SiteConfig:
     dns: list[str]
     disable_password_auth: bool
     enable_firewall: bool
+    sparse: bool = True
     default_password: str = "password"
     nic_attach: str = ""
     packages: list[str] = field(
@@ -148,6 +149,7 @@ def load_site_config(site_dir: Path, site_name: str) -> SiteConfig:
         timeout_sec=int(hv.get("timeout_sec", 30)),
         pool=str(st.get("pool", "tank")),
         dataset=str(st.get("dataset", "vms")),
+        sparse=bool(st.get("sparse", True)),
         image_url=str(img.get("url", "")),
         image_sha256=str(img.get("sha256", "")),
         vm_name=str(vm.get("name", f"{site_name}-vm")),

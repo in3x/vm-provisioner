@@ -262,11 +262,15 @@ class TrueNASDriver(BaseDriver):
 
         zvol = self._zvol_path()
         if not self._dataset_exists(zvol):
-            self._call(
-                "pool.dataset.create",
-                [{"name": zvol, "type": "VOLUME", "volsize": cfg.disk_gb * 1024**3}],
-            )
-            log.info("Created zvol %s (%d GiB)", zvol, cfg.disk_gb)
+            zvol_payload = {
+                "name": zvol,
+                "type": "VOLUME",
+                "volsize": cfg.disk_gb * 1024**3,
+                "sparse": cfg.sparse,
+            }
+            self._call("pool.dataset.create", [zvol_payload])
+            mode = "sparse (thin)" if cfg.sparse else "thick"
+            log.info("Created %s zvol %s (%d GiB ceiling)", mode, zvol, cfg.disk_gb)
         return zvol
 
     def stream_image(self, image: Path) -> None:
