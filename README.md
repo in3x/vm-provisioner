@@ -197,8 +197,10 @@ pool = "tank"
 dataset = "vms"
 
 [image]
-url = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.raw"
-sha256 = "6576628045958c281df8d64119d6718816f19a008c5ea4c856358c2a41d9c63b"
+# Use 'generic' (NOT 'genericcloud') on on-premise KVM / TrueNAS SCALE so the kernel
+# includes AHCI/SATA CD-ROM drivers to read the NoCloud cidata.iso seed drive.
+url = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.raw"
+sha256 = "32bc19d928787d384a96851985457f9cb7670bdeef0a5ea59b233191e300ef0bb42ba0cc61abca0b5f79c81c8658639d79f836a6f863a68950de84ba37997ac1"
 
 [vm]
 name = "truenas-backup-vm"
