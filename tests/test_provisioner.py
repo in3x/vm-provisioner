@@ -178,13 +178,11 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_cfg(self.tmp / "site-conf" / "bad-sha", "bad-sha")
 
-    def test_static_mode_requires_ip_and_gateway(self):
+    def test_static_mode_requires_ip(self):
         cfg_dir = make_site_dir(self.tmp, "no-net")
         text = (cfg_dir / "vm-provisioner.conf").read_text()
         (cfg_dir / "vm-provisioner.conf").write_text(
-            text.replace('ip = "10.0.0.50"', 'ip = ""').replace(
-                'gateway = "10.0.0.1"', 'gateway = ""'
-            )
+            text.replace('ip = "10.0.0.50"', 'ip = ""')
         )
         with self.assertRaises(ValueError):
             load_cfg(cfg_dir, "no-net")

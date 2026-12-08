@@ -60,15 +60,26 @@ def _yaml_list(items: list[str], indent: int) -> str:
 
 def render_network_config(cfg: SiteConfig, template: str) -> str:
     if cfg.net_mode == "static":
-        mode_block = (
-            f"      dhcp4: false\n"
-            f"      addresses: [{cfg.ip}/{cfg.cidr}]\n"
-            f"      routes:\n"
-            f"        - to: default\n"
-            f"          via: {cfg.gateway}\n"
-            f"      nameservers:\n"
-            f"        addresses: [{', '.join(cfg.dns)}]"
-        )
+        parts = [
+            "      dhcp4: false",
+            f"      addresses: [{cfg.ip}/{cfg.cidr}]",
+        ]
+        if cfg.gateway:
+            parts.extend(
+                [
+                    "      routes:",
+                    "        - to: default",
+                    f"          via: {cfg.gateway}",
+                ]
+            )
+        if cfg.dns:
+            parts.extend(
+                [
+                    "      nameservers:",
+                    f"        addresses: [{', '.join(cfg.dns)}]",
+                ]
+            )
+        mode_block = "\n".join(parts)
     else:
         mode_block = (
             "      dhcp4: true\n"

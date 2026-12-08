@@ -205,12 +205,8 @@ def validate_site_config(cfg: SiteConfig) -> None:
         )
     if not cfg.mac_address:
         problems.append("vm.mac_address is required (Netplan matches on MAC)")
-    if cfg.net_mode == "static":
-        for label, val in (("ip", cfg.ip), ("gateway", cfg.gateway)):
-            if not val:
-                problems.append(
-                    f"network.{label} is required when network.mode = 'static'"
-                )
+    if cfg.net_mode == "static" and not cfg.ip:
+        problems.append("network.ip is required when network.mode = 'static'")
     if cfg.vcpus < 1 or cfg.memory_mb < 256 or cfg.disk_gb < 8:
         problems.append(
             "vm sizing below minimum (vcpus>=1, memory_mb>=256, disk_gb>=8)"
