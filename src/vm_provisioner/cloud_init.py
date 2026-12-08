@@ -105,6 +105,15 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     else:
         mounts_block = "# mounts: none configured initially (set up post-provisioning)"
 
+    password = cfg.default_password or "password"
+    chpasswd_block = (
+        f"chpasswd:\n"
+        f"  list: |\n"
+        f"    root:{password}\n"
+        f"    admin:{password}\n"
+        f"  expire: false"
+    )
+
     firewall_cmds = []
     if cfg.enable_firewall:
         firewall_cmds.append("  - ufw allow OpenSSH")
@@ -121,6 +130,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         hostname=cfg.hostname,
         packages=packages,
         ssh_keys=ssh_keys,
+        chpasswd_block=chpasswd_block,
         ssh_pwauth="true" if not cfg.disable_password_auth else "false",
         mounts_block=mounts_block,
         firewall_cmds="\n".join(firewall_cmds),

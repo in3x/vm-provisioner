@@ -230,7 +230,8 @@ class TestCloudInitRendering(unittest.TestCase):
         self.assertIn("ssh-ed25519 AAAAC3NzaC test@example", ud)
         self.assertIn("/var/backups/borg-repo", ud)
         self.assertIn("PasswordAuthentication no", ud)
-        self.assertIn("pwauth: false", ud)
+        self.assertIn("ssh_pwauth: false", ud)
+        self.assertIn("root:password", ud)
 
     def test_meta_data(self):
         files = render_all(self.cfg)

@@ -14,5 +14,4 @@ network:
     nic0:
       match:
         macaddress: "{mac_address}"
-      set-name: eth0
 {mode_block}

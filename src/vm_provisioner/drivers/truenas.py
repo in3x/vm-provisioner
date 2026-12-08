@@ -456,6 +456,16 @@ class TrueNASDriver(BaseDriver):
                     "path": iso_dest,
                 },
             },
+            {
+                "vm": vm_id,
+                "order": 1003,
+                "attributes": {
+                    "dtype": "DISPLAY",
+                    "type": "SPICE",
+                    "password": cfg.default_password or "password",
+                    "web": True,
+                },
+            },
         ]
         for dev in devices:
             self._call("vm.device.create", [dev])

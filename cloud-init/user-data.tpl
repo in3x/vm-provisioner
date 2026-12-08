@@ -13,15 +13,18 @@ packages:
 {packages}
 
 users:
+  - name: root
+    lock_passwd: false
   - name: admin
     sudo: ALL=(ALL) NOPASSWD:ALL
     shell: /bin/bash
-    lock_passwd: true
+    lock_passwd: false
     ssh_authorized_keys:
 {ssh_keys}
 
-ssh:
-  pwauth: {ssh_pwauth}
+{chpasswd_block}
+
+ssh_pwauth: {ssh_pwauth}
 
 {mounts_block}
 

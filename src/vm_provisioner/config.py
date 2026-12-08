@@ -98,6 +98,7 @@ class SiteConfig:
     dns: list[str]
     disable_password_auth: bool
     enable_firewall: bool
+    default_password: str = "password"
     nic_attach: str = ""
     ssh_keys: list[str] = field(default_factory=list)
     mounts: list[dict[str, str]] = field(default_factory=list)
@@ -161,6 +162,8 @@ def load_site_config(site_dir: Path, site_name: str) -> SiteConfig:
         mounts=[dict(m) for m in mounts.get("entries", [])],
         disable_password_auth=bool(hard.get("disable_password_auth", True)),
         enable_firewall=bool(hard.get("enable_firewall", True)),
+        default_password=str(hard.get("default_password", "password")).strip()
+        or "password",
         api_token=api_token,
         raw=raw,
     )
