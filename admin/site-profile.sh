@@ -110,7 +110,7 @@ create_profile() {
         echo "[+] Assigned unique MAC: $new_mac"
     fi
     if [[ -f "$dest/$PROFILE_CONF" ]]; then
-        sed -i "s/^name = \"backup-vm\"/name = \"$site\"/" "$dest/$PROFILE_CONF"
+        sed -i -E "s/^name = \"(backup-vm|generic-vm)\"/name = \"$site\"/" "$dest/$PROFILE_CONF"
     fi
 
     # Auto-fetch upstream checksum for the configured cloud image
@@ -121,9 +121,9 @@ create_profile() {
         echo "[+] Injected upstream checksum: ${upstream_hash:0:16}..."
     fi
 
-    # Placeholder for the secret API token; operator fills it in, chmod 600.
+    # Placeholder for the secret API credentials; operator fills it in, chmod 600.
     if [[ ! -f "$dest/api-token" ]]; then
-        printf 'REPLACE_WITH_TRUENAS_API_TOKEN\n' > "$dest/api-token"
+        printf 'REPLACE_WITH_TRUENAS_API_KEY_OR_XCPNG_PASSWORD\n' > "$dest/api-token"
         chmod 600 "$dest/api-token"
         echo "[+] Created secret placeholder: $dest/api-token (chmod 600)"
     fi
@@ -132,79 +132,16 @@ create_profile() {
 }
 
 # Stage 1, Run N: merge new upstream keys into the existing site profile.
-# Uses Python stdlib tomllib for validation and a key-wise merge that never
-# overwrites site-customized values.
+# Uses admin/merge-toml.py to perform an aggregate merge:
+# - Preserves all customized site data (values for driver, endpoint, MAC, IP, keys, etc.)
+# - Moves in new upstream comments, explanations, and new fields in the right section order
 merge_profile() {
     local site="$1"
     local dest="$SITE_CONF_DIR/$site"
     local tpl="$TEMPLATE_DIR/$PROFILE_CONF"
     local site_conf="$dest/$PROFILE_CONF"
 
-    python3 - "$tpl" "$site_conf" <<'PYEOF'
-import sys
-import tomllib
-from pathlib import Path
-
-template_path, site_path = Path(sys.argv[1]), Path(sys.argv[2])
-
-with open(template_path, "rb") as f:
-    template = tomllib.load(f)
-with open(site_path, "rb") as f:
-    site = tomllib.load(f)
-
-added = []
-
-def merge(tpl: dict, site: dict, prefix: str = "") -> None:
-    for key, val in tpl.items():
-        if key not in site:
-            site[key] = val
-            added.append(f"{prefix}{key}")
-        elif isinstance(val, dict) and isinstance(site[key], dict):
-            merge(val, site[key], f"{prefix}{key}.")
-
-merge(template, site)
-
-if added:
-    # Re-serialize the merged structure. tomllib is read-only, so emit TOML
-    # manually with a small deterministic writer that preserves site values.
-    def fmt_value(v):
-        if isinstance(v, bool):
-            return "true" if v else "false"
-        if isinstance(v, (int, float)):
-            return str(v)
-        if isinstance(v, str):
-            return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
-        if isinstance(v, list):
-            return "[" + ", ".join(fmt_value(i) for i in v) + "]"
-        raise TypeError(f"unsupported type: {type(v)}")
-
-    def write_table(tbl: dict, header: str, out: list) -> None:
-        simple = {k: v for k, v in tbl.items() if not isinstance(v, dict)}
-        tables = {k: v for k, v in tbl.items() if isinstance(v, dict)}
-        if header:
-            out.append(f"[{header}]")
-        for k, v in simple.items():
-            out.append(f"{k} = {fmt_value(v)}")
-        if simple and tables:
-            out.append("")
-        for k, v in tables.items():
-            sub = f"{header}.{k}" if header else k
-            write_table(v, sub, out)
-            out.append("")
-
-    lines: list = []
-    write_table(site, "", lines)
-    site_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-    for key in added:
-        print(f"[+] Added new upstream key: {key}")
-    print(f"[+] Merged upstream defaults into {site_path} ({len(added)} new keys).")
-else:
-    print(f"[i] {site_path} is already up to date with conf/ templates.")
-
-# Validate the result parses cleanly.
-with open(site_path, "rb") as f:
-    tomllib.load(f)
-PYEOF
+    python3 "$SCRIPT_DIR/merge-toml.py" "$tpl" "$site_conf"
 }
 
 show_diff() {

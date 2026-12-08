@@ -16,6 +16,7 @@ lifecycle and profile management.
 Detailed architectural, technical, and operational specifications are available in `docs/`:
 
 - [**System Architecture & Topology**](docs/architecture.md): 4-tier model, WSL vs TrueNAS vs XCP-ng, 90/10 split, data flows, and account boundary segregation.
+- [**XCP-ng / XenServer Hypervisor Setup**](docs/xcpng-setup.md): Native XenAPI XML-RPC provisioning, Storage Repository selection, and NoCloud VDI seeding on XCP-ng.
 - [**Design & Specifications**](docs/design.md): Two-stage configuration lifecycle, deterministic site resolution, Netplan MAC matching, and driver lifecycle contracts.
 - [**Security & Threat Model**](docs/security.md): Security boundaries, token storage (`chmod 0600`), cryptographic SHA256 image verification, and guest hardening.
 - [**Anti-Patterns Catalog**](docs/anti-patterns.md): Documented architectural traps, failed patterns, and approved alternatives.
@@ -42,7 +43,8 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
   `status`, `wait_for_ssh`). `truenas.py` provisions on TrueNAS SCALE via
   the supported WebSocket JSON-RPC 2.0 API at `/websocket` (zvol + VM + ISO +
   NIC/MAC + boot), completely avoiding the deprecated REST API. `xcpng.py`
-  provides an interface-ready stub for future XCP-ng XenAPI integration.
+  provisions on XCP-ng / XenServer via native XenAPI XML-RPC on Dom0 port 443
+  (VDI creation, raw HTTP image streaming, NoCloud VDI seeding, VIF/MAC, and boot).
 - **Cross-hypervisor networking & collision prevention:**
   `cloud-init/network-config.tpl` matches NICs by **MAC address**
   (`match: { macaddress: "..." }`) in Netplan v2 — never by kernel interface name
@@ -72,7 +74,7 @@ vm-provisioner/
 ├── docs/                           # Architecture, design, and security specifications
 ├── src/vm_provisioner/             # Stdlib-only engine + drivers/
 ├── scripts/                        # build-zipapp.sh, install.sh, uninstall.sh, self-backup.sh
-└── tests/test_provisioner.py       # Stdlib unittest suite (35 tests)
+└── tests/test_provisioner.py       # Stdlib unittest suite (52 tests)
 ```
 
 ---

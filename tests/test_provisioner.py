@@ -350,14 +350,140 @@ class TestDrivers(unittest.TestCase):
         self.assertIsInstance(d, TrueNASDriver)
         self.assertEqual(d.name, "truenas")
 
-    def test_get_driver_xcpng_stub(self):
+    def test_get_driver_xcpng(self):
         cfg_dir = make_site_dir(self.tmp, "xcp-vm", driver="xcpng")
         cfg = load_cfg(cfg_dir, "xcp-vm")
         d = get_driver(cfg)
         self.assertIsInstance(d, XCPngDriver)
-        with self.assertRaises(DriverError) as cm:
-            d.status()
-        self.assertIn("stub", str(cm.exception))
+        self.assertEqual(d.name, "xcpng")
+
+    def test_xcpng_credentials_parsing(self):
+        cfg_dir = make_site_dir(
+            self.tmp, "xcp-vm", driver="xcpng", token="admin:secret123"
+        )
+        cfg = load_cfg(cfg_dir, "xcp-vm")
+        d = XCPngDriver(cfg)
+        self.assertEqual(d._parse_credentials(), ("admin", "secret123"))
+
+        cfg.api_token = "simplepw"
+        self.assertEqual(d._parse_credentials(), ("root", "simplepw"))
+
+        cfg.api_token = ""
+        with self.assertRaises(DriverError):
+            d._parse_credentials()
+
+    def test_xcpng_status_absent_and_running(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-vm", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-vm")
+        d = XCPngDriver(cfg)
+
+        mock_proxy = mock.MagicMock()
+        with mock.patch.object(d, "_session") as sess:
+            sess.return_value.__enter__.return_value = (mock_proxy, "session-123")
+            with mock.patch.object(d, "_xapi_call") as xcall:
+                # Absent test
+                xcall.return_value = {}
+                self.assertEqual(d.status(), {"state": "absent"})
+
+                # Running test
+                xcall.return_value = {
+                    "OpaqueRef:vm-1": {
+                        "name_label": "test-vm",
+                        "power_state": "Running",
+                        "uuid": "uuid-vm-1",
+                        "is_a_template": False,
+                        "is_control_domain": False,
+                    }
+                }
+                st = d.status()
+                self.assertEqual(st["state"], "running")
+                self.assertEqual(st["id"], "OpaqueRef:vm-1")
+                self.assertEqual(st["uuid"], "uuid-vm-1")
+
+    def test_xcpng_create_conflict(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-vm", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-vm")
+        d = XCPngDriver(cfg)
+        with mock.patch.object(d, "status") as st:
+            st.return_value = {"state": "running", "id": "OpaqueRef:vm-1"}
+            with self.assertRaises(DriverError, msg="existing VM must block create"):
+                d.create_vm(Path("/tmp/cidata.iso"), Path("/tmp/img.raw"))
+
+    def test_xcpng_create_vm_success(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-vm", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-vm")
+        d = XCPngDriver(cfg)
+
+        dummy_iso = self.tmp / "cidata.iso"
+        dummy_iso.write_bytes(b"ISO DATA")
+        dummy_img = self.tmp / "img.raw"
+        dummy_img.write_bytes(b"IMAGE DATA")
+
+        mock_proxy = mock.MagicMock()
+        with (
+            mock.patch.object(d, "status", return_value={"state": "absent"}),
+            mock.patch.object(d, "_session") as sess,
+            mock.patch.object(
+                d, "_find_sr", return_value=("SR:1", {"name_label": "Local storage"})
+            ),
+            mock.patch.object(
+                d,
+                "_find_template",
+                return_value=("TPL:1", {"name_label": "Other install media"}),
+            ),
+            mock.patch.object(
+                d,
+                "_find_network",
+                return_value=("NET:1", {"name_label": "Pool network"}),
+            ),
+            mock.patch.object(d, "_upload_vdi_data") as mock_upload,
+            mock.patch.object(d, "_xapi_call") as xcall,
+        ):
+            sess.return_value.__enter__.return_value = (mock_proxy, "session-123")
+            xcall.side_effect = lambda proxy, method, *args: {
+                "VM.clone": "VM:1",
+                "VM.set_is_a_template": None,
+                "VM.set_VCPUs_max": None,
+                "VM.set_VCPUs_at_startup": None,
+                "VM.set_memory_limits": None,
+                "VM.set_HVM_boot_params": None,
+                "VM.add_to_platform": None,
+                "VDI.create": "VDI:1",
+                "VBD.create": "VBD:1",
+                "VIF.create": "VIF:1",
+                "VM.start": None,
+            }.get(method, "OK")
+
+            res = d.create_vm(dummy_iso, dummy_img)
+            self.assertEqual(res["state"], "running")
+            self.assertEqual(res["id"], "VM:1")
+            self.assertEqual(mock_upload.call_count, 2)  # OS image + cidata ISO
+
+    def test_xcpng_destroy_vm(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-vm", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-vm")
+        d = XCPngDriver(cfg)
+
+        with (
+            mock.patch.object(
+                d, "status", return_value={"state": "running", "id": "VM:1"}
+            ),
+            mock.patch.object(d, "_session") as sess,
+            mock.patch.object(d, "_xapi_call") as xcall,
+        ):
+            mock_proxy = mock.MagicMock()
+            sess.return_value.__enter__.return_value = (mock_proxy, "session-123")
+            xcall.side_effect = lambda proxy, method, *args: {
+                "VM.get_power_state": "Running",
+                "VM.clean_shutdown": None,
+                "VM.get_VBDs": ["VBD:1"],
+                "VBD.get_record": {"empty": False, "VDI": "VDI:1"},
+                "VM.destroy": None,
+                "VDI.destroy": None,
+            }.get(method, "OK")
+
+            d.destroy_vm()
+            # If no exception raised, success
 
     def test_unknown_driver(self):
         cfg_dir = make_site_dir(self.tmp, "weird", driver="xcpng")

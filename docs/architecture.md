@@ -62,10 +62,10 @@ flowchart TD
    - Runs KVM/QEMU virtual machines under Linux kernel virtualization.
    - Can simultaneously serve as an NFS/iSCSI storage provider for external hypervisors (such as XCP-ng).
 
-3. **Tier 3: XCP-ng Virtualization Pool (Interface Ready)**
+3. **Tier 3: XCP-ng Virtualization Pool (Production Ready)**
    - Enterprise Xen-based virtualization environment.
-   - Mounts storage repositories (SRs) served by TrueNAS via NFS or iSCSI.
-   - Controlled via XCP-ng Pool Master using `xe` CLI or XenAPI over XML-RPC.
+   - Mounts local or shared Storage Repositories (SRs, such as `"Local storage"` or TrueNAS NFS shares).
+   - Managed directly via Dom0 port 443 using native XenAPI XML-RPC and HTTP PUT VDI image streaming.
 
 4. **Tier 4: Provisioned Guest OS**
    - Headless cloud-init enabled Linux distribution (Debian 12 Bookworm or Ubuntu Server).
@@ -95,7 +95,7 @@ To prevent vendor lock-in to any specific virtualization platform, `vm-provision
 │                                                                        │
 │  - base_driver.py                (Abstract lifecycle contract)         │
 │  - drivers/truenas.py            (TrueNAS SCALE REST API v2.0 driver)  │
-│  - drivers/xcpng.py              (XCP-ng xe/XenAPI stub driver)        │
+│  - drivers/xcpng.py              (XCP-ng native XenAPI XML-RPC driver) │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 

@@ -101,6 +101,7 @@ class SiteConfig:
     sparse: bool = True
     default_password: str = ""
     nic_attach: str = ""
+    sr_name: str = ""
     packages: list[str] = field(
         default_factory=lambda: ["python3", "openssh-server", "ufw"]
     )
@@ -150,6 +151,7 @@ def load_site_config(site_dir: Path, site_name: str) -> SiteConfig:
         pool=str(st.get("pool", "tank")),
         dataset=str(st.get("dataset", "vms")),
         sparse=bool(st.get("sparse", True)),
+        sr_name=str(st.get("sr_name", "")).strip(),
         image_url=str(img.get("url", "")),
         image_sha256=str(img.get("sha256", "")),
         vm_name=str(vm.get("name", f"{site_name}-vm")),
@@ -194,6 +196,11 @@ def validate_site_config(cfg: SiteConfig) -> None:
         problems.append(
             f"site-conf/{cfg.site}/api-token is empty; create a TrueNAS API key "
             + "(System > API Keys) and store it there with chmod 600"
+        )
+    elif cfg.driver == "xcpng" and not cfg.api_token:
+        problems.append(
+            f"site-conf/{cfg.site}/api-token is empty; save root:password (or password) "
+            + f"in site-conf/{cfg.site}/api-token with chmod 600"
         )
     if not cfg.image_url.startswith(("http://", "https://")):
         problems.append(f"image.url must be an http(s) URL, got '{cfg.image_url}'")
