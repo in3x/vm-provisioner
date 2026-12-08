@@ -18,6 +18,7 @@ Detailed architectural, technical, and operational specifications are available 
 - [**System Architecture & Topology**](docs/architecture.md): 4-tier model, WSL vs TrueNAS vs XCP-ng, 90/10 split, data flows, and account boundary segregation.
 - [**Design & Specifications**](docs/design.md): Two-stage configuration lifecycle, deterministic site resolution, Netplan MAC matching, and driver lifecycle contracts.
 - [**Security & Threat Model**](docs/security.md): Security boundaries, token storage (`chmod 0600`), cryptographic SHA256 image verification, and guest hardening.
+- [**Anti-Patterns Catalog**](docs/anti-patterns.md): Documented architectural traps, failed patterns, and approved alternatives.
 
 ---
 
