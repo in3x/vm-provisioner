@@ -10,9 +10,11 @@ hostname: {hostname}
 preserve_hostname: false
 
 disable_root: false
+package_update: false
+package_upgrade: false
+package_reboot_if_required: false
 
-packages:
-{packages}
+{packages_block}
 
 users:
   - default

@@ -90,7 +90,12 @@ def render_network_config(cfg: SiteConfig, template: str) -> str:
 
 
 def render_user_data(cfg: SiteConfig, template: str) -> str:
-    packages = _yaml_list(cfg.packages, 0) if cfg.packages else "  []"
+    if cfg.packages:
+        packages_block = "packages:\n" + _yaml_list(cfg.packages, 0)
+    else:
+        packages_block = (
+            "# packages: none on initial boot (deferred to application setup)"
+        )
     ssh_keys = _yaml_list(cfg.ssh_keys, 6) if cfg.ssh_keys else "      []"
 
     if cfg.mounts:
@@ -116,9 +121,15 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
 
     firewall_cmds = []
     if cfg.enable_firewall:
-        firewall_cmds.append("  - ufw allow OpenSSH")
-        firewall_cmds.append("  - ufw logging low")
-        firewall_cmds.append("  - ufw --force enable")
+        firewall_cmds.append(
+            "  - command -v ufw >/dev/null 2>&1 && ufw allow OpenSSH || true"
+        )
+        firewall_cmds.append(
+            "  - command -v ufw >/dev/null 2>&1 && ufw logging low || true"
+        )
+        firewall_cmds.append(
+            "  - command -v ufw >/dev/null 2>&1 && ufw --force enable || true"
+        )
     hardening_cmds = []
     if cfg.disable_password_auth:
         hardening_cmds.append(
@@ -129,7 +140,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
 
     return template.format(
         hostname=cfg.hostname,
-        packages=packages,
+        packages_block=packages_block,
         ssh_keys=ssh_keys,
         chpasswd_block=chpasswd_block,
         password=password,
