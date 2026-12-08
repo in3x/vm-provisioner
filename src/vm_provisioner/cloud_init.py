@@ -131,6 +131,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         packages=packages,
         ssh_keys=ssh_keys,
         chpasswd_block=chpasswd_block,
+        password=password,
         ssh_pwauth="true" if not cfg.disable_password_auth else "false",
         mounts_block=mounts_block,
         firewall_cmds="\n".join(firewall_cmds),
@@ -138,18 +139,25 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     )
 
 
-def render_meta_data(cfg: SiteConfig, template: str) -> str:
-    return template.format(instance_id=cfg.instance_id, hostname=cfg.hostname)
+def render_meta_data(
+    cfg: SiteConfig, template: str, instance_id: str | None = None
+) -> str:
+    inst_id = instance_id or cfg.instance_id
+    return template.format(instance_id=inst_id, hostname=cfg.hostname)
 
 
-def render_all(cfg: SiteConfig, template_dir: Path = TEMPLATE_DIR) -> dict[str, str]:
+def render_all(
+    cfg: SiteConfig,
+    template_dir: Path = TEMPLATE_DIR,
+    instance_id: str | None = None,
+) -> dict[str, str]:
     """Render all three NoCloud seed files; returns {filename: content}."""
     user_tpl = (template_dir / "user-data.tpl").read_text(encoding="utf-8")
     meta_tpl = (template_dir / "meta-data.tpl").read_text(encoding="utf-8")
     net_tpl = (template_dir / "network-config.tpl").read_text(encoding="utf-8")
     return {
         "user-data": render_user_data(cfg, user_tpl),
-        "meta-data": render_meta_data(cfg, meta_tpl),
+        "meta-data": render_meta_data(cfg, meta_tpl, instance_id),
         "network-config": render_network_config(cfg, net_tpl),
     }
 
@@ -158,7 +166,12 @@ def build_cidata_iso(
     cfg: SiteConfig, output: Path, template_dir: Path = TEMPLATE_DIR
 ) -> Path:
     """Render templates and build the NoCloud cidata.iso at ``output``."""
-    files = render_all(cfg, template_dir)
+    import uuid
+
+    # Unique instance ID ensures Cloud-Init re-executes first-boot modules
+    # (users, chpasswd, network) on every freshly rendered seed ISO.
+    fresh_instance_id = f"{cfg.instance_id}-{uuid.uuid4().hex[:6]}"
+    files = render_all(cfg, template_dir, instance_id=fresh_instance_id)
     output.parent.mkdir(parents=True, exist_ok=True)
     tool = _find_iso_tool()
     with tempfile.TemporaryDirectory(prefix="vm-provisioner-nocloud-") as tmp:

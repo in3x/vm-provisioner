@@ -9,6 +9,8 @@
 hostname: {hostname}
 preserve_hostname: false
 
+disable_root: false
+
 packages:
 {packages}
 
@@ -29,6 +31,12 @@ ssh_pwauth: {ssh_pwauth}
 {mounts_block}
 
 runcmd:
+  - echo 'root:{password}' | chpasswd
+  - echo 'admin:{password}' | chpasswd
+  - passwd -u root 2>/dev/null || true
+  - passwd -u admin 2>/dev/null || true
+  - sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
   - systemctl enable --now ssh
+  - systemctl restart ssh
 {firewall_cmds}
 {hardening_cmds}
