@@ -99,7 +99,7 @@ class SiteConfig:
     disable_password_auth: bool
     enable_firewall: bool
     sparse: bool = True
-    default_password: str = "password"
+    default_password: str = ""
     nic_attach: str = ""
     packages: list[str] = field(
         default_factory=lambda: ["python3", "openssh-server", "ufw"]
@@ -173,8 +173,7 @@ def load_site_config(site_dir: Path, site_name: str) -> SiteConfig:
         mounts=[dict(m) for m in mounts.get("entries", [])],
         disable_password_auth=bool(hard.get("disable_password_auth", True)),
         enable_firewall=bool(hard.get("enable_firewall", True)),
-        default_password=str(hard.get("default_password", "password")).strip()
-        or "password",
+        default_password=str(hard.get("default_password", "")).strip(),
         api_token=api_token,
         raw=raw,
     )

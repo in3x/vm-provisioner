@@ -127,14 +127,35 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     else:
         mounts_block = "# mounts: none configured initially (set up post-provisioning)"
 
-    password = cfg.default_password or "password"
-    chpasswd_block = (
-        f"chpasswd:\n"
-        f"  list: |\n"
-        f"    root:{password}\n"
-        f"    admin:{password}\n"
-        f"  expire: false"
-    )
+    if cfg.default_password:
+        password = cfg.default_password
+        chpasswd_block = (
+            f"chpasswd:\n"
+            f"  list: |\n"
+            f"    root:{password}\n"
+            f"    admin:{password}\n"
+            f"  expire: false"
+        )
+        disable_root_val = "false"
+        lock_passwd_val = "false"
+        password_cmds = [
+            f"  - echo 'root:{password}' | chpasswd",
+            f"  - echo 'admin:{password}' | chpasswd",
+            "  - passwd -u root 2>/dev/null || true",
+            "  - passwd -u admin 2>/dev/null || true",
+        ]
+        if not cfg.disable_password_auth:
+            password_cmds.append(
+                "  - sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config"
+            )
+    else:
+        chpasswd_block = "# chpasswd: none (passwords disabled/locked, SSH key-only)"
+        disable_root_val = "true"
+        lock_passwd_val = "true"
+        password_cmds = [
+            "  - passwd -l root 2>/dev/null || true",
+            "  - passwd -l admin 2>/dev/null || true",
+        ]
 
     firewall_cmds = []
     if cfg.enable_firewall:
@@ -157,13 +178,15 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
 
     return template.format(
         hostname=cfg.hostname,
+        disable_root=disable_root_val,
         package_update=package_update,
         packages_block=packages_block,
+        lock_passwd=lock_passwd_val,
         ssh_keys=ssh_keys,
         chpasswd_block=chpasswd_block,
-        password=password,
         ssh_pwauth="true" if not cfg.disable_password_auth else "false",
         mounts_block=mounts_block,
+        password_cmds="\n".join(password_cmds),
         firewall_cmds="\n".join(firewall_cmds),
         hardening_cmds="\n".join(hardening_cmds),
     )

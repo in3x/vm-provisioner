@@ -229,7 +229,18 @@ class TestCloudInitRendering(unittest.TestCase):
         self.assertIn("/var/backups/borg-repo", ud)
         self.assertIn("PasswordAuthentication no", ud)
         self.assertIn("ssh_pwauth: false", ud)
-        self.assertIn("root:password", ud)
+        self.assertIn("lock_passwd: true", ud)
+        self.assertIn("disable_root: true", ud)
+
+    def test_user_data_with_password(self):
+        self.cfg.default_password = "mypassword"
+        self.cfg.disable_password_auth = False
+        files = render_all(self.cfg)
+        ud = files["user-data"]
+        self.assertIn("root:mypassword", ud)
+        self.assertIn("lock_passwd: false", ud)
+        self.assertIn("disable_root: false", ud)
+        self.assertIn("ssh_pwauth: true", ud)
 
     def test_meta_data(self):
         files = render_all(self.cfg)
