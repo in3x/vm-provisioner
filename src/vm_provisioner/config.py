@@ -100,6 +100,9 @@ class SiteConfig:
     enable_firewall: bool
     default_password: str = "password"
     nic_attach: str = ""
+    packages: list[str] = field(
+        default_factory=lambda: ["python3", "openssh-server", "ufw"]
+    )
     ssh_keys: list[str] = field(default_factory=list)
     mounts: list[dict[str, str]] = field(default_factory=list)
     api_token: str = field(repr=False, default="")
@@ -158,6 +161,12 @@ def load_site_config(site_dir: Path, site_name: str) -> SiteConfig:
         gateway=str(net.get("gateway", "")),
         dns=[str(d) for d in net.get("dns", [])],
         nic_attach=str(net.get("nic_attach", "")).strip(),
+        packages=[
+            str(p)
+            for p in raw.get("packages", {}).get(
+                "include", ["python3", "openssh-server", "ufw"]
+            )
+        ],
         ssh_keys=[str(k) for k in ssh.get("authorized_keys", [])],
         mounts=[dict(m) for m in mounts.get("entries", [])],
         disable_password_auth=bool(hard.get("disable_password_auth", True)),

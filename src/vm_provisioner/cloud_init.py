@@ -90,7 +90,7 @@ def render_network_config(cfg: SiteConfig, template: str) -> str:
 
 
 def render_user_data(cfg: SiteConfig, template: str) -> str:
-    packages = _yaml_list(DEFAULT_PACKAGES, 0)
+    packages = _yaml_list(cfg.packages, 0) if cfg.packages else "  []"
     ssh_keys = _yaml_list(cfg.ssh_keys, 6) if cfg.ssh_keys else "      []"
 
     if cfg.mounts:

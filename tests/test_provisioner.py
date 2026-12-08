@@ -225,7 +225,7 @@ class TestCloudInitRendering(unittest.TestCase):
     def test_user_data_contains_packages_keys_mounts(self):
         files = render_all(self.cfg)
         ud = files["user-data"]
-        for pkg in ("borgbackup", "openssh-server", "nfs-common"):
+        for pkg in ("python3", "openssh-server", "ufw"):
             self.assertIn(pkg, ud)
         self.assertIn("ssh-ed25519 AAAAC3NzaC test@example", ud)
         self.assertIn("/var/backups/borg-repo", ud)
