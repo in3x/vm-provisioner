@@ -381,7 +381,15 @@ class TrueNASDriver(BaseDriver):
         cfg = self.cfg
         existing = self.status()
         if existing["state"] != "absent":
-            raise DriverError(f"VM '{cfg.vm_name}' already exists; destroy it first")
+            vm_id = existing.get("id")
+            state = existing.get("state")
+            raise DriverError(
+                f"VM '{cfg.vm_name}' already exists on hypervisor (ID: {vm_id}, state: {state}).\n"
+                f"    To re-provision or start fresh, delete the existing VM definition first:\n"
+                f"        vm-provisioner destroy {cfg.site}\n"
+                f"    To inspect its current live status without re-provisioning:\n"
+                f"        vm-provisioner status {cfg.site}"
+            )
 
         zvol = self._ensure_zvol()
         dataset = f"{cfg.pool}/{cfg.dataset}"

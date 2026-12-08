@@ -73,6 +73,21 @@ def cmd_create(args: argparse.Namespace) -> int:
             return 1
         print("[!] Bypassing MAC conflicts due to --force flag.", file=sys.stderr)
 
+    # Check if VM already exists before spending time building ISO and fetching images
+    existing = driver.status()
+    if existing["state"] != "absent":
+        vm_id = existing.get("id")
+        state = existing.get("state")
+        print(
+            f"[-] Error: VM '{cfg.vm_name}' already exists on hypervisor (ID: {vm_id}, state: {state}).\n"
+            f"    To re-provision or start fresh, delete the existing VM definition first:\n"
+            f"        vm-provisioner destroy {site}\n"
+            f"    To check its live status without modifying anything:\n"
+            f"        vm-provisioner status {site}",
+            file=sys.stderr,
+        )
+        return 1
+
     out_dir = Path(args.output_dir) if args.output_dir else cfg.path / "artifacts"
     iso = build_cidata_iso(cfg, out_dir / "cidata.iso")
     image = fetch_image(cfg.image_url, cfg.image_sha256)
