@@ -1,0 +1,42 @@
+# Ruff configuration for vm-provisioner
+# T201 (print statements) are allowed in CLI tools where print() is used for user output
+
+# Line length
+line-length = 88
+
+# Enable specific rules
+select = [
+    "E",      # pycodestyle errors
+    "F",      # Pyflakes
+    "W",      # pycodestyle warnings
+    "C90",    # mccabe complexity
+    "I",      # isort
+    "B",      # flake8-bugbear
+    "Q",      # flake8-quotes
+    "UP",     # pyupgrade
+    "ANN",    # flake8-annotations
+    "D",      # pydocstyle
+    "COM",    # flake8-commas
+    "PTH",    # flake8-use-pathlib
+    "PL",     # Pylint
+    "RUF",    # Ruff-specific rules
+]
+
+# Ignore specific rules
+ignore = [
+    "T201",   # Allow print() in CLI tools for user output
+    "D203",   # Incompatible with D211 (blank line before class)
+    "D212",   # Incompatible with D213 (multi-line summary first line)
+    "ANN401", # Allow Any in specific cases
+    "PLR0911", # Allow many return statements
+    "PLR0915", # Allow many statements
+    "C901",   # Allow complex functions
+]
+
+# pydocstyle settings
+[lint.pydocstyle]
+convention = "google"
+
+# isort settings
+[lint.isort]
+known-first-party = ["vm_provisioner"]
