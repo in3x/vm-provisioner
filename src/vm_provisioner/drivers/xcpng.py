@@ -39,6 +39,19 @@ from ..mac_util import get_active_network_macs
 log = logging.getLogger(__name__)
 
 
+def _sanitize_xapi_arg(val: Any) -> Any:
+    """Coerce integers exceeding 32-bit XML-RPC limits into strings for XenAPI."""
+    if isinstance(val, int) and (val > 2147483647 or val < -2147483648):
+        return str(val)
+    if isinstance(val, dict):
+        return {k: _sanitize_xapi_arg(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_xapi_arg(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_sanitize_xapi_arg(v) for v in val)
+    return val
+
+
 class XCPngDriver(BaseDriver):
     name: str = "xcpng"
     _ctx: ssl.SSLContext
@@ -82,9 +95,10 @@ class XCPngDriver(BaseDriver):
         *args: Any,
     ) -> Any:
         """Call a XenAPI XML-RPC method and unwrap standard Response struct."""
+        sanitized_args = [_sanitize_xapi_arg(a) for a in args]
         try:
             func = getattr(proxy, method)
-            res = func(*args)
+            res = func(*sanitized_args)
         except (DriverError, xmlrpc.client.Error, OSError) as exc:
             err_str = str(exc)
             hint = ""
@@ -374,15 +388,16 @@ class XCPngDriver(BaseDriver):
             )
 
             mem_bytes = cfg.memory_mb * 1024 * 1024
+            mem_str = str(mem_bytes)
             self._xapi_call(
                 proxy,
                 "VM.set_memory_limits",
                 session,
                 vm_ref,
-                mem_bytes,
-                mem_bytes,
-                mem_bytes,
-                mem_bytes,
+                mem_str,
+                mem_str,
+                mem_str,
+                mem_str,
             )
 
             # 4. Configure UEFI boot firmware
@@ -414,7 +429,7 @@ class XCPngDriver(BaseDriver):
                 "name_label": f"{cfg.vm_name}-disk",
                 "name_description": f"Root disk for {cfg.vm_name}",
                 "SR": sr_ref,
-                "virtual_size": vdi_bytes,
+                "virtual_size": str(vdi_bytes),
                 "type": "user",
                 "sharable": False,
                 "read_only": False,
@@ -457,7 +472,7 @@ class XCPngDriver(BaseDriver):
                 "name_label": f"{cfg.vm_name}-cidata",
                 "name_description": f"NoCloud cloud-init seed for {cfg.vm_name}",
                 "SR": sr_ref,
-                "virtual_size": seed_size,
+                "virtual_size": str(seed_size),
                 "type": "user",
                 "sharable": False,
                 "read_only": False,
@@ -642,6 +657,187 @@ class XCPngDriver(BaseDriver):
         log.info(
             "XCP-ng image streaming is integrated into create_vm() via /import_raw_vdi."
         )
+
+    def boot_rescue(self, iso_name: str, sr_name: str = "") -> dict[str, Any]:
+        """Attach rescue ISO as a bootable CD drive, set CD boot priority, and start VM."""
+        with self._session() as (proxy, session):
+            # 1. Locate VM ref
+            vms: dict[str, dict[str, Any]] = self._xapi_call(
+                proxy, "VM.get_all_records", session
+            )
+            vm_ref = None
+            for ref, vm in vms.items():
+                if (
+                    not vm.get("is_a_template")
+                    and vm.get("name_label") == self.cfg.vm_name
+                ):
+                    vm_ref = ref
+                    break
+            if not vm_ref:
+                raise DriverError(f"VM '{self.cfg.vm_name}' not found on XCP-ng host.")
+
+            # 2. Locate Rescue ISO VDI
+            vdis: dict[str, dict[str, Any]] = self._xapi_call(
+                proxy, "VDI.get_all_records", session
+            )
+            iso_vdi_ref = None
+            iso_vdi_rec = None
+            for ref, vdi in vdis.items():
+                label = vdi.get("name_label", "")
+                if label == iso_name or iso_name in label:
+                    if sr_name:
+                        sr_ref = vdi.get("SR")
+                        sr_rec = self._xapi_call(
+                            proxy, "SR.get_record", session, sr_ref
+                        )
+                        if sr_rec.get("name_label") != sr_name:
+                            continue
+                    iso_vdi_ref = ref
+                    iso_vdi_rec = vdi
+                    break
+
+            if not iso_vdi_ref or iso_vdi_rec is None:
+                available = [
+                    vdi.get("name_label", "")
+                    for vdi in vdis.values()
+                    if vdi.get("name_label", "").endswith(".iso")
+                ]
+                raise DriverError(
+                    f"Rescue ISO '{iso_name}' not found on XCP-ng.\n"
+                    f"Available ISOs: {', '.join(sorted(available))}"
+                )
+
+            log.info(
+                "Using rescue ISO '%s' (ref: %s)",
+                iso_vdi_rec.get("name_label"),
+                iso_vdi_ref,
+            )
+
+            # 3. Stop VM if currently running
+            power_state = self._xapi_call(proxy, "VM.get_power_state", session, vm_ref)
+            if power_state == "Running":
+                log.info(
+                    "Stopping VM '%s' before attaching rescue media...",
+                    self.cfg.vm_name,
+                )
+                try:
+                    self._xapi_call(proxy, "VM.clean_shutdown", session, vm_ref)
+                except (DriverError, xmlrpc.client.Error, OSError):
+                    self._xapi_call(proxy, "VM.hard_shutdown", session, vm_ref)
+
+            # 4. Check existing VBDs
+            vbds: list[str] = self._xapi_call(proxy, "VM.get_VBDs", session, vm_ref)
+            for vbd_ref in vbds:
+                vrec = self._xapi_call(proxy, "VBD.get_record", session, vbd_ref)
+                if vrec.get("userdevice") == "0":
+                    # Mark OS disk non-bootable while rescue ISO is primary
+                    self._xapi_call(proxy, "VBD.set_bootable", session, vbd_ref, False)
+                if vrec.get("other_config", {}).get(
+                    "vm_provisioner_rescue"
+                ) == "true" or (
+                    vrec.get("type") == "CD" and vrec.get("VDI") == iso_vdi_ref
+                ):
+                    log.info("Removing old rescue VBD %s", vbd_ref)
+                    self._xapi_call(proxy, "VBD.destroy", session, vbd_ref)
+
+            # 5. Determine available userdevice
+            allowed: list[str] = self._xapi_call(
+                proxy, "VM.get_allowed_VBD_devices", session, vm_ref
+            )
+            device = "3" if "3" in allowed else ("2" if "2" in allowed else allowed[0])
+
+            # 6. Create CD VBD
+            cd_vbd_rec = {
+                "VM": vm_ref,
+                "VDI": iso_vdi_ref,
+                "userdevice": device,
+                "bootable": True,
+                "mode": "RO",
+                "type": "CD",
+                "empty": False,
+                "other_config": {"vm_provisioner_rescue": "true"},
+                "qos_algorithm_type": "",
+                "qos_algorithm_params": {},
+            }
+            rescue_vbd = self._xapi_call(proxy, "VBD.create", session, cd_vbd_rec)
+            log.info(
+                "Attached rescue ISO as CD drive (device %s, ref: %s)",
+                device,
+                rescue_vbd,
+            )
+
+            # 7. Configure boot order to prioritize CD
+            hvm = self._xapi_call(proxy, "VM.get_HVM_boot_params", session, vm_ref)
+            hvm["order"] = "dc"
+            self._xapi_call(proxy, "VM.set_HVM_boot_params", session, vm_ref, hvm)
+
+            # 8. Start VM in rescue mode
+            log.info("Booting VM '%s' in rescue mode...", self.cfg.vm_name)
+            self._xapi_call(proxy, "VM.start", session, vm_ref, False, False)
+            return {
+                "id": vm_ref,
+                "name": self.cfg.vm_name,
+                "state": "running",
+                "mode": "rescue",
+                "iso": iso_name,
+                "rescue_vbd": rescue_vbd,
+            }
+
+    def revert_rescue(self) -> dict[str, Any]:
+        """Eject rescue ISO, restore OS disk as bootable, and restart VM."""
+        with self._session() as (proxy, session):
+            vms: dict[str, dict[str, Any]] = self._xapi_call(
+                proxy, "VM.get_all_records", session
+            )
+            vm_ref = None
+            for ref, vm in vms.items():
+                if (
+                    not vm.get("is_a_template")
+                    and vm.get("name_label") == self.cfg.vm_name
+                ):
+                    vm_ref = ref
+                    break
+            if not vm_ref:
+                raise DriverError(f"VM '{self.cfg.vm_name}' not found on XCP-ng host.")
+
+            power_state = self._xapi_call(proxy, "VM.get_power_state", session, vm_ref)
+            if power_state == "Running":
+                log.info(
+                    "Stopping VM '%s' to revert rescue configuration...",
+                    self.cfg.vm_name,
+                )
+                try:
+                    self._xapi_call(proxy, "VM.clean_shutdown", session, vm_ref)
+                except (DriverError, xmlrpc.client.Error, OSError):
+                    self._xapi_call(proxy, "VM.hard_shutdown", session, vm_ref)
+
+            vbds: list[str] = self._xapi_call(proxy, "VM.get_VBDs", session, vm_ref)
+            for vbd_ref in vbds:
+                vrec = self._xapi_call(proxy, "VBD.get_record", session, vbd_ref)
+                if vrec.get("userdevice") == "0":
+                    self._xapi_call(proxy, "VBD.set_bootable", session, vbd_ref, True)
+                if (
+                    vrec.get("other_config", {}).get("vm_provisioner_rescue") == "true"
+                    or vrec.get("type") == "CD"
+                ):
+                    log.info("Ejecting rescue VBD %s", vbd_ref)
+                    try:
+                        self._xapi_call(proxy, "VBD.destroy", session, vbd_ref)
+                    except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                        log.warning("Could not destroy rescue VBD %s: %s", vbd_ref, exc)
+
+            hvm = self._xapi_call(proxy, "VM.get_HVM_boot_params", session, vm_ref)
+            hvm.pop("order", None)
+            self._xapi_call(proxy, "VM.set_HVM_boot_params", session, vm_ref, hvm)
+
+            log.info("Starting VM '%s' back in normal OS mode...", self.cfg.vm_name)
+            self._xapi_call(proxy, "VM.start", session, vm_ref, False, False)
+            return {
+                "id": vm_ref,
+                "name": self.cfg.vm_name,
+                "state": "running",
+                "mode": "normal",
+            }
 
     def image_stream_command(self, image: Path) -> str:
         """Return the manual CLI alternative command for reference."""

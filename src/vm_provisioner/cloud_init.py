@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .config import SiteConfig
+from .config import SiteConfig, normalize_mount
 
 log = logging.getLogger(__name__)
 
@@ -105,9 +105,30 @@ def render_network_config(cfg: SiteConfig, template: str) -> str:
 
 
 def render_user_data(cfg: SiteConfig, template: str) -> str:
-    if cfg.packages:
+    bg = cfg.identity.breakglass_user
+    lock_passwd_val = "false" if cfg.default_password else "true"
+    disable_root_val = "false" if cfg.default_password else "true"
+
+    # Auto-inject hypervisor guest utilities if packages are requested
+    packages = list(cfg.packages)
+    agent_cmds: list[str] = []
+    if packages:
+        if cfg.driver == "xcpng":
+            if "xe-guest-utilities" not in packages:
+                packages.append("xe-guest-utilities")
+            agent_cmds.append(
+                "  - systemctl enable --now xe-daemon 2>/dev/null || systemctl enable --now xe-guest-utilities 2>/dev/null || true"
+            )
+        elif cfg.driver == "truenas":
+            if "qemu-guest-agent" not in packages:
+                packages.append("qemu-guest-agent")
+            agent_cmds.append(
+                "  - systemctl enable --now qemu-guest-agent 2>/dev/null || true"
+            )
+
+    if packages:
         package_update = "true"
-        packages_block = "packages:\n" + _yaml_list(cfg.packages, 0)
+        packages_block = "packages:\n" + _yaml_list(packages, 0)
     else:
         package_update = "false"
         packages_block = (
@@ -115,15 +136,56 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         )
     ssh_keys = _yaml_list(cfg.ssh_keys, 6) if cfg.ssh_keys else "      []"
 
+    # Build users block for break-glass and local users
+    user_entries = [
+        f"  - name: {bg.username}",
+        f"    uid: {bg.uid}",
+        f"    gid: {bg.gid}",
+        f"    homedir: {bg.homedir}",
+        "    no_create_home: false",
+        "    sudo: ALL=(ALL) NOPASSWD:ALL",
+        "    shell: /bin/bash",
+        f"    lock_passwd: {lock_passwd_val}",
+    ]
+    if bg.groups:
+        user_entries.append(f"    groups: [{', '.join(bg.groups)}]")
+    if bg.ssh_authorized_keys:
+        user_entries.append("    ssh_authorized_keys:")
+        for key in bg.ssh_authorized_keys:
+            user_entries.append(f"      - {key}")
+
+    if cfg.identity.provider == "none":
+        for u in cfg.identity.local_users:
+            user_entries.append(f"  - name: {u.username}")
+            user_entries.append(f"    uid: {u.uid}")
+            user_entries.append(f"    gid: {u.gid}")
+            if u.sudo:
+                user_entries.append("    sudo: ALL=(ALL) NOPASSWD:ALL")
+            user_entries.append(f"    shell: {u.shell}")
+            if u.groups:
+                user_entries.append(f"    groups: [{', '.join(u.groups)}]")
+            if u.ssh_authorized_keys:
+                user_entries.append("    ssh_authorized_keys:")
+                for key in u.ssh_authorized_keys:
+                    user_entries.append(f"      - {key}")
+
+    users_block = "\n".join(user_entries)
+
     if cfg.mounts:
         mount_lines = ["mounts:"]
         for m in cfg.mounts:
-            src = m.get("source", "")
-            tgt = m.get("target", "")
-            fstype = m.get("fstype", "nfs")
-            opts = m.get("options", "defaults,_netdev")
-            mount_lines.append(f"  - [{src}, {tgt}, {fstype}, {opts}]")
-        mounts_block = "\n".join(mount_lines)
+            norm = normalize_mount(m)
+            src = norm["source"]
+            tgt = norm["target"]
+            fstype = norm["fstype"]
+            opts = norm["options"]
+            if src and tgt:
+                mount_lines.append(f"  - [{src}, {tgt}, {fstype}, {opts}]")
+        mounts_block = (
+            "\n".join(mount_lines)
+            if len(mount_lines) > 1
+            else "# mounts: none configured initially (set up post-provisioning)"
+        )
     else:
         mounts_block = "# mounts: none configured initially (set up post-provisioning)"
 
@@ -133,16 +195,14 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
             f"chpasswd:\n"
             f"  list: |\n"
             f"    root:{password}\n"
-            f"    admin:{password}\n"
+            f"    {bg.username}:{password}\n"
             f"  expire: false"
         )
-        disable_root_val = "false"
-        lock_passwd_val = "false"
         password_cmds = [
             f"  - echo 'root:{password}' | chpasswd",
-            f"  - echo 'admin:{password}' | chpasswd",
+            f"  - echo '{bg.username}:{password}' | chpasswd",
             "  - passwd -u root 2>/dev/null || true",
-            "  - passwd -u admin 2>/dev/null || true",
+            f"  - passwd -u {bg.username} 2>/dev/null || true",
         ]
         if not cfg.disable_password_auth:
             password_cmds.append(
@@ -150,11 +210,9 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
             )
     else:
         chpasswd_block = "# chpasswd: none (passwords disabled/locked, SSH key-only)"
-        disable_root_val = "true"
-        lock_passwd_val = "true"
         password_cmds = [
             "  - passwd -l root 2>/dev/null || true",
-            "  - passwd -l admin 2>/dev/null || true",
+            f"  - passwd -l {bg.username} 2>/dev/null || true",
         ]
 
     firewall_cmds = []
@@ -170,9 +228,12 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         )
     hardening_cmds = []
     if cfg.disable_password_auth:
+        hardening_cmds.append("  - mkdir -p /etc/ssh/sshd_config.d")
         hardening_cmds.append(
-            "  - sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' "
-            "/etc/ssh/sshd_config"
+            "  - printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' > /etc/ssh/sshd_config.d/99-disable-pwauth.conf"
+        )
+        hardening_cmds.append(
+            "  - sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config"
         )
         hardening_cmds.append("  - systemctl restart ssh")
 
@@ -183,11 +244,13 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         packages_block=packages_block,
         lock_passwd=lock_passwd_val,
         ssh_keys=ssh_keys,
+        users_block=users_block,
         chpasswd_block=chpasswd_block,
         ssh_pwauth="true" if not cfg.disable_password_auth else "false",
         mounts_block=mounts_block,
         admin_uid=cfg.admin_uid,
         admin_gid=cfg.admin_gid,
+        agent_cmds="\n".join(agent_cmds),
         password_cmds="\n".join(password_cmds),
         firewall_cmds="\n".join(firewall_cmds),
         hardening_cmds="\n".join(hardening_cmds),

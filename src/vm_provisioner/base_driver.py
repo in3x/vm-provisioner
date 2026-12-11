@@ -56,3 +56,15 @@ class BaseDriver(abc.ABC):
         """Return the command to stream the image to hypervisor (optional)."""
         _ = image
         return ""
+
+    def boot_rescue(self, iso_name: str, sr_name: str = "") -> dict[str, Any]:
+        """Attach rescue ISO, swap boot priority, and start/reboot the VM."""
+        raise NotImplementedError(
+            f"Driver '{self.name}' does not implement boot_rescue."
+        )
+
+    def revert_rescue(self) -> dict[str, Any]:
+        """Detach rescue ISO, restore normal OS boot priority, and reboot."""
+        raise NotImplementedError(
+            f"Driver '{self.name}' does not implement revert_rescue."
+        )

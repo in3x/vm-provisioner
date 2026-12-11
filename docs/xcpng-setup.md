@@ -33,6 +33,7 @@ Unlike traditional setups that require Xen Orchestra (XO) or third-party Python 
 - **Identical CLI Interface**: All `vm-provisioner` commands (`validate-site`, `plan`, `create`, `status`, `destroy`) function identically whether targeting TrueNAS SCALE or XCP-ng.
 - **Automated UEFI Boot**: VMs are cloned from the built-in `"Other install media"` template and configured with `HVM_boot_params = {"firmware": "uefi"}` and `platform = {"boot": "uefi", "secureboot": "false"}`.
 - **Automated NoCloud Seeding**: The NoCloud `cidata.iso` seed drive is automatically streamed into a small dedicated VDI on the Storage Repository and attached as non-bootable Disk 1 (`userdevice: 1`), enabling Cloud-Init to mount and run unattended setup on first boot.
+- **Automated Guest Utilities Injection**: `vm-provisioner` automatically injects `xe-guest-utilities` and enables `xe-daemon` on first boot, establishing full XenStore communication for IP discovery and Xen Orchestra telemetry without manual intervention.
 
 ---
 
@@ -112,6 +113,10 @@ authorized_keys = [
 # NFS Client Node Preset
 include = ["python3", "openssh-server", "ufw", "nfs-common", "nfswatch", "sysstat", "fio"]
 
+[mounts]
+# Optional guest mounts (using fstab aliases or [[mounts.entries]])
+entries = []
+
 [hardening]
 default_password = ""               # Locks console/password authentication
 disable_password_auth = true        # Enforces SSH key-only access
@@ -148,7 +153,27 @@ Check the live state of the VM:
 vm-provisioner status just-in-thyme
 ```
 
-### Step 5: Clean Teardown
+### Step 5: Booting Off a Rescue ISO (Offline Disk Examination)
+Attach a bootable rescue ISO (e.g. from an existing ISO Storage Repository like `"TrueNAS-ISOs"`), prioritize the CD drive, and keep the OS root disk attached as a secondary non-booting drive (`/dev/xvda`):
+```bash
+vm-provisioner rescue just-in-thyme --iso erasestation_26.12_1.iso
+```
+
+From the VM console in Xen Orchestra or XenCenter, mount the root partition to inspect filesystem layout, cloud-init logs, and canonical UID/GID allocations:
+```bash
+mkdir -p /mnt/sysroot
+mount -o ro /dev/xvda1 /mnt/sysroot
+cat /mnt/sysroot/etc/passwd | grep -E "admin|sysbreak"
+ls -la /mnt/sysroot/usr/local/home/
+```
+
+### Step 6: Reverting from Rescue Mode
+Eject the rescue ISO, restore the primary OS disk as bootable, and restart the VM back into normal OS operation:
+```bash
+vm-provisioner rescue just-in-thyme --revert
+```
+
+### Step 7: Clean Teardown
 Stops the VM, removes the VM definition, and deletes the associated root disk and seed VDIs from the Storage Repository:
 ```bash
 vm-provisioner destroy just-in-thyme

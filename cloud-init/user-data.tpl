@@ -16,16 +16,11 @@ package_reboot_if_required: false
 
 {packages_block}
 
+bootcmd:
+  - mkdir -p /usr/local/home
+
 users:
-  - default
-  - name: admin
-    uid: {admin_uid}
-    gid: {admin_gid}
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    shell: /bin/bash
-    lock_passwd: {lock_passwd}
-    ssh_authorized_keys:
-{ssh_keys}
+{users_block}
 
 {chpasswd_block}
 
@@ -35,6 +30,14 @@ ssh_pwauth: {ssh_pwauth}
 
 runcmd:
   - systemctl enable --now ssh
+  - grep -q '^UID_MIN' /etc/login.defs && sed -i 's/^UID_MIN.*/UID_MIN 1001/' /etc/login.defs || echo 'UID_MIN 1001' >> /etc/login.defs
+  - grep -q '^UID_MAX' /etc/login.defs && sed -i 's/^UID_MAX.*/UID_MAX 1999/' /etc/login.defs || echo 'UID_MAX 1999' >> /etc/login.defs
+  - grep -q '^GID_MIN' /etc/login.defs && sed -i 's/^GID_MIN.*/GID_MIN 1001/' /etc/login.defs || echo 'GID_MIN 1001' >> /etc/login.defs
+  - grep -q '^GID_MAX' /etc/login.defs && sed -i 's/^GID_MAX.*/GID_MAX 1999/' /etc/login.defs || echo 'GID_MAX 1999' >> /etc/login.defs
+  - if [ -f /etc/adduser.conf ]; then sed -i 's/^FIRST_UID=.*/FIRST_UID=1001/' /etc/adduser.conf; sed -i 's/^LAST_UID=.*/LAST_UID=1999/' /etc/adduser.conf; sed -i 's/^FIRST_GID=.*/FIRST_GID=1001/' /etc/adduser.conf; sed -i 's/^LAST_GID=.*/LAST_GID=1999/' /etc/adduser.conf; fi
+  - id -u debian >/dev/null 2>&1 && userdel -r debian || true
+  - id -u ubuntu >/dev/null 2>&1 && userdel -r ubuntu || true
+{agent_cmds}
 {password_cmds}
 {firewall_cmds}
 {hardening_cmds}

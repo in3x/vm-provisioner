@@ -99,6 +99,11 @@ To prevent vendor lock-in to any specific virtualization platform, `vm-provision
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
+### Hypervisor Guest Code Auto-Injection Rule
+Every VM target provisioned by `vm-provisioner` automatically injects the management guest agent appropriate for its hypervisor target to ensure zero-touch hypervisor telemetry, IP reporting, and clean shutdown coordination:
+- **XCP-ng (`driver = "xcpng"`)**: Automatically injects `xe-guest-utilities` into packages and enables `xe-daemon` via `runcmd`. XenStore immediately receives guest IPs, memory stats, and OS version for display in Xen Orchestra / XenCenter.
+- **TrueNAS SCALE / KVM (`driver = "truenas"`)**: Automatically injects `qemu-guest-agent` into packages and enables `qemu-guest-agent` via `runcmd`. QEMU Guest Agent communicates over the VirtIO serial channel to report guest network interfaces and state.
+
 ### Why Netplan MAC Matching is Critical
 Kernel interface naming is non-deterministic across hypervisors:
 - TrueNAS SCALE KVM: VirtIO NICs appear as `enp0s3` or `enp0s4`.
@@ -128,7 +133,7 @@ The system recognizes four distinct account domains:
 | **1. WSL Operator** | Runs `vm-provisioner` CLI, builds ISOs, manages git/jj | WSL Workstation | Local user account |
 | **2. TrueNAS API Service Account** | Creates ZFS zvols, uploads ISOs, creates & starts KVM VMs | TrueNAS SCALE (`Credentials -> API Keys`) | HTTP Bearer Token (`site-conf/<site>/api-token`) |
 | **3. XCP-ng Storage Repository (SR)** | Allows XCP-ng hypervisors to read/write VM disks on TrueNAS | TrueNAS NFS Export or iSCSI Target | **NFS:** Host IP network rule (no user)<br>**iSCSI:** CHAP initiator/target secrets |
-| **4. Provisioned Guest OS User** | Operational service user inside the deployed Linux VM | `cloud-init/user-data.tpl` | SSH Public Key (ED25519) |
+| **4. Provisioned Guest OS Users** | Break-glass admin (UID 1000 at `/usr/local/home/`) & directory/human accounts (UID 2000+) | `cloud-init/user-data.tpl` | SSH Public Key (ED25519) |
 
 ### Why TrueNAS API Account $\neq$ XCP-ng SR Account
 

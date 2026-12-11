@@ -39,7 +39,8 @@ def _load(args: argparse.Namespace) -> tuple[str, SiteConfig]:
         args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
     )
     site = resolve_site(args.site, custom_root)
-    cfg = load_site_config(site_path(site, custom_root), site)
+    cli_secrets = getattr(args, "secrets", None)
+    cfg = load_site_config(site_path(site, custom_root), site, cli_secrets=cli_secrets)
     log.info(
         "Active site profile: %s (driver=%s, vm=%s)", site, cfg.driver, cfg.vm_name
     )
@@ -150,12 +151,27 @@ def cmd_render_iso(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rescue(args: argparse.Namespace) -> int:
+    _, cfg = _load(args)
+    driver = get_driver(cfg)
+    if args.revert:
+        res = driver.revert_rescue()
+        print(f"[+] Reverted VM '{cfg.vm_name}' from rescue mode to normal boot: {res}")
+    else:
+        res = driver.boot_rescue(iso_name=args.iso, sr_name=args.sr)
+        print(
+            f"[+] VM '{cfg.vm_name}' booted into rescue mode with ISO '{args.iso}': {res}"
+        )
+    return 0
+
+
 def cmd_validate_site(args: argparse.Namespace) -> int:
     custom_root = (
         args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
     )
     site = resolve_site(args.site, custom_root)
-    cfg = load_site_config(site_path(site, custom_root), site)
+    cli_secrets = getattr(args, "secrets", None)
+    cfg = load_site_config(site_path(site, custom_root), site, cli_secrets=cli_secrets)
     print(f"[+] site-conf/{site} is valid:")
     print(f"    driver={cfg.driver} endpoint={cfg.endpoint}")
     print(
@@ -166,7 +182,22 @@ def cmd_validate_site(args: argparse.Namespace) -> int:
     print(
         f"    network mode={cfg.net_mode} ip={cfg.ip or '-'} gateway={cfg.gateway or '-'}"
     )
-    print(f"    api-token: {'set' if cfg.api_token else 'MISSING'}")
+
+    sec_source = str(cfg.secrets.source_path or "site-conf/<site>/api-token")
+    print(f"[+] Secrets verified: {sec_source} (type: {cfg.secrets.source_type})")
+    print("    - Hypervisor token: set")
+
+    from .secrets import audit_user_access
+
+    records, _ = audit_user_access(cfg, cfg.secrets)
+    print("[+] Cloud-Init Users Access Audit:")
+    for r in records:
+        key_str = f"{r['key_count']} SSH key(s)" if r["has_ssh_key"] else "NO SSH keys"
+        pw_str = "password set" if r["has_password"] else "no password (SSH only)"
+        print(
+            f"    - {r['username']} (UID {r['uid']}, {r['role']}): {key_str}, {pw_str}"
+        )
+    return 0
 
     conflicts = check_mac_collisions(
         cfg.mac_address,
@@ -274,6 +305,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Custom site-conf directory (default: site-conf/ or ~/.config/vm-provisioner/site-conf)",
     )
+    p.add_argument(
+        "--secrets",
+        type=Path,
+        help="Path to external secrets file (overrides default ~/.config resolution)",
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_site(sp: argparse.ArgumentParser) -> None:
@@ -346,6 +382,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("validate-site", help="Validate site-conf/<SITE> only")
     add_site(sp)
     sp.set_defaults(func=cmd_validate_site)
+
+    sp = sub.add_parser(
+        "rescue",
+        help="Boot VM off a rescue ISO or revert to normal OS boot",
+    )
+    add_site(sp)
+    sp.add_argument(
+        "--iso",
+        default="erasestation_26.12_1.iso",
+        help="Rescue ISO name (default: erasestation_26.12_1.iso)",
+    )
+    sp.add_argument(
+        "--sr",
+        default="",
+        help="Storage Repository containing the ISO (optional)",
+    )
+    sp.add_argument(
+        "--revert",
+        action="store_true",
+        help="Eject rescue ISO, restore OS disk bootability, and reboot back to OS",
+    )
+    sp.set_defaults(func=cmd_rescue)
 
     sp = sub.add_parser(
         "generate-mac",

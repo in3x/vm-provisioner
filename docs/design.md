@@ -64,12 +64,48 @@ The guest operating system is configured using Cloud-Init's `NoCloud` datasource
 
 ### Rendered Artifacts
 1. **`user-data`**:
+   - `bootcmd`: Pre-creates parent directory (`mkdir -p /usr/local/home`) prior to user provisioning.
+   - `users`: Configures canonical UID 1000 break-glass user (`homedir: /usr/local/home/<username>`, `no_create_home: false`, passwordless sudo, authorized SSH keys). In `provider = "none"` mode, renders any declared local human users strictly with UID/GID $\ge 2000$.
+   - `runcmd`: Enforces the `1001–1999` non-system utility range in `/etc/login.defs` and `/etc/adduser.conf`, starts `ssh`, and enables `ufw` firewall rules.
    - Package installation list (`borgbackup`, `python3`, `openssh-server`, `nfs-common`, `ufw`).
-   - Creation of the default unprivileged administrative user `admin` with passwordless sudo.
-   - Injection of SSH authorized public keys.
+   - Hypervisor guest agent auto-injection (`xe-guest-utilities` on XCP-ng, `qemu-guest-agent` on TrueNAS KVM).
    - Disable password-based SSH authentication (`ssh_pwauth: false`).
    - Remote storage mounts are optional (`entries = []` by default); `nfs-common` is pre-installed so storage mounts can be configured flexibly post-provisioning once storage exports are verified inside the machine.
-   - Post-boot hardening commands via `runcmd`.
+
+### Guest Mount Aliases & Multiline Configuration
+
+Guest mount entries in `vm-provisioner.conf` map directly to `/etc/fstab` inside the guest. To eliminate the need for mental translation from existing mountpoints, the parser accepts standard `fstab` field aliases:
+
+- **Source / Spec**: `filesystem`, `file_system`, `source`, `spec`, `device`, `fs`
+- **Target / Mountpoint**: `mounted_on`, `mounted`, `mount_point`, `mountpoint`, `target`, `dir`, `path`, `destination`
+- **FS Type**: `fs_type`, `fstype`, `type`, `vfstype` (defaults to `"nfs"`)
+- **Options**: `options`, `opts`, `mntops` (defaults to `"defaults,_netdev"`)
+
+Entries can be configured using either syntax:
+
+> **TOML Syntax Note**: In the TOML specification, inline tables `{ ... }` cannot contain internal line breaks between the `{` and `}`. To write each field on its own line, use **Format B (`[[mounts.entries]]`)**.
+
+**Format A — Multiline Array (each inline table on a single line):**
+```toml
+[mounts]
+entries = [
+  { filesystem = "192.168.21.12:/mnt/tank/backups", mounted_on = "/var/backups/borg-repo", fs_type = "nfs", options = "defaults,_netdev" },
+  { filesystem = "192.168.21.12:/mnt/tank/scratch", mounted_on = "/mnt/scratch" },
+]
+```
+
+**Format B — TOML Array of Tables (recommended for one field per line):**
+```toml
+[[mounts.entries]]
+filesystem = "192.168.21.12:/mnt/tank/backups"
+mounted_on = "/var/backups/borg-repo"
+fs_type    = "nfs"
+options    = "defaults,_netdev"
+
+[[mounts.entries]]
+filesystem = "192.168.21.12:/mnt/tank/scratch"
+mounted_on = "/mnt/scratch"
+```
 2. **`meta-data`**:
    - `instance-id`: Deterministically set to `vm-provisioner-<site>-<vm_name>`.
    - `local-hostname`: Set to `<vm_name>`.

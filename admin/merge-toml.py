@@ -22,15 +22,16 @@ def fmt_value(v: Any) -> str:
     if isinstance(v, (int, float)):
         return str(v)
     if isinstance(v, str):
-        escaped = v.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
+        cleaned = v.strip().replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
+        return f'"{cleaned}"'
     if isinstance(v, list):
         if not v:
             return "[]"
         if all(isinstance(x, str) for x in v):
             escaped_items = [
-                f'"{x.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"'
+                f'"{x.strip().replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34)).replace(chr(10), "")}"'
                 for x in v
+                if x.strip()
             ]
             return f"[{', '.join(escaped_items)}]"
         return "[" + ", ".join(fmt_value(x) for x in v) + "]"
@@ -57,13 +58,51 @@ def merge_toml(template_path: Path, site_path: Path) -> tuple[str, list[str]]:
         doc_site = tomlkit.parse(site_path.read_text(encoding="utf-8"))
         added: list[str] = []
 
+        def get_existing_keys(doc: Any) -> list[str]:
+            keys: list[str] = []
+            if "ssh" in doc and "authorized_keys" in doc["ssh"]:
+                keys = [
+                    str(k).strip()
+                    for k in doc["ssh"]["authorized_keys"]
+                    if str(k).strip()
+                ]
+            if (
+                not keys
+                and "identity" in doc
+                and "breakglass_user" in doc["identity"]
+                and "ssh_authorized_keys" in doc["identity"]["breakglass_user"]
+            ):
+                keys = [
+                    str(k).strip()
+                    for k in doc["identity"]["breakglass_user"]["ssh_authorized_keys"]
+                    if str(k).strip()
+                ]
+            return keys
+
+        existing_keys = get_existing_keys(doc_site)
+
         def merge_tables(t_tbl: Any, s_tbl: Any, prefix: str = "") -> None:
             for k, val in t_tbl.items():
                 if k not in s_tbl:
+                    # Never insert an empty authorized_keys if site already has keys configured
+                    if (
+                        k in ("ssh_authorized_keys", "authorized_keys")
+                        and existing_keys
+                    ):
+                        s_tbl.append(k, existing_keys)
+                        added.append(f"{prefix}{k}")
+                        continue
                     s_tbl.append(k, val)
                     added.append(f"{prefix}{k}")
                 elif hasattr(val, "items") and hasattr(s_tbl[k], "items"):
                     merge_tables(val, s_tbl[k], f"{prefix}{k}.")
+                elif (
+                    k in ("ssh_authorized_keys", "authorized_keys")
+                    and existing_keys
+                    and not s_tbl[k]
+                ):
+                    # Never overwrite non-empty user keys with empty template keys
+                    s_tbl[k] = existing_keys
 
         merge_tables(doc_template, doc_site)
         return tomlkit.dumps(doc_site), added
@@ -82,6 +121,19 @@ def merge_toml(template_path: Path, site_path: Path) -> tuple[str, list[str]]:
     added_keys: list[str] = []
 
     def get_site_val(sec: str, key: str) -> tuple[bool, Any]:
+        if (sec == "identity.breakglass_user" and key == "ssh_authorized_keys") or (
+            sec == "ssh" and key == "authorized_keys"
+        ):
+            existing = (
+                site_data.get("identity", {})
+                .get("breakglass_user", {})
+                .get("ssh_authorized_keys")
+                or site_data.get("ssh", {}).get("authorized_keys")
+                or []
+            )
+            if existing:
+                return True, existing
+
         if not sec:
             return (key in site_data), site_data.get(key)
         parts = sec.split(".")

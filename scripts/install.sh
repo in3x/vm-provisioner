@@ -48,14 +48,14 @@ cp -r "$REPO_ROOT/src" "$LIB_DIR/"
 cp "$REPO_ROOT/dist/${PROJECT}.pyz" "$TARGET"
 chmod +x "$TARGET"
 
-# Config: link the canonical templates and site-conf for global execution
+# Config: link the canonical templates for global execution; site-conf & secrets live in ~/.config/
 mkdir -p "$CONFIG_DIR"
 rm -rf "$CONFIG_DIR/conf"
 ln -s "$REPO_ROOT/conf" "$CONFIG_DIR/conf"
-if [[ ! -e "$CONFIG_DIR/site-conf" && -d "$REPO_ROOT/site-conf" ]]; then
-    ln -s "$REPO_ROOT/site-conf" "$CONFIG_DIR/site-conf"
-    echo "[+] Linked site profiles: $CONFIG_DIR/site-conf -> $REPO_ROOT/site-conf"
-fi
+mkdir -p "$CONFIG_DIR/site-conf"
+mkdir -p "$CONFIG_DIR/secrets"
+chmod 700 "$CONFIG_DIR/secrets"
+echo "[+] Config directory ready at $CONFIG_DIR"
 
 echo "[+] Installed $TARGET"
 echo "[+] Library copy at $LIB_DIR/src"

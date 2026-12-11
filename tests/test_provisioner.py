@@ -266,6 +266,27 @@ class TestCloudInitRendering(unittest.TestCase):
         self.assertIn("uid: 1000", ud)
         self.assertIn("gid: 1000", ud)
 
+    def test_user_data_mounts_aliases(self):
+        self.cfg.mounts = [
+            {
+                "filesystem": "192.168.1.10:/tank/data",
+                "mounted_on": "/mnt/data",
+                "fs_type": "nfs4",
+                "opts": "ro,defaults",
+            },
+            {
+                "spec": "192.168.1.10:/tank/scratch",
+                "mounted": "/mnt/scratch",
+            },
+        ]
+        files = render_all(self.cfg)
+        ud = files["user-data"]
+        self.assertIn("[192.168.1.10:/tank/data, /mnt/data, nfs4, ro,defaults]", ud)
+        self.assertIn(
+            "[192.168.1.10:/tank/scratch, /mnt/scratch, nfs, defaults,_netdev]",
+            ud,
+        )
+
     def test_meta_data(self):
         files = render_all(self.cfg)
         self.assertIn("instance-id: vm-provisioner-test-vm-test-vm", files["meta-data"])

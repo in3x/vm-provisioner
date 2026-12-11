@@ -230,8 +230,11 @@ dns = []
 authorized_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... operator@workstation"]
 
 [mounts]
-# Optional: left empty initially; nfs-common is pre-installed so mounts
-# can easily be configured once inside the machine after provisioning.
+# Optional: mounts can be configured as a multiline array or [[mounts.entries]]
+# using traditional fstab aliases (filesystem, mounted_on, fs_type, opts).
+# entries = [
+#   { filesystem = "192.168.1.12:/mnt/tank/backups", mounted_on = "/var/backups" },
+# ]
 entries = []
 
 [hardening]
@@ -326,19 +329,23 @@ vm-provisioner destroy [SITE]
     Stop and delete the VM definition (idempotent).
 vm-provisioner status [SITE]
     Print live hypervisor execution state (exit 0 if running, 2 otherwise).
+vm-provisioner rescue [SITE] [--iso ISO] [--sr SR] [--revert]
+    Boot VM into rescue mode off specified ISO (keeping OS disk attached as non-booting drive), or revert back to normal OS boot.
 vm-provisioner render-iso [SITE] [-o OUT.iso] [--render-only]
     Render templates into cidata.iso; --render-only prints seed text to stdout.
 vm-provisioner validate-site [SITE]
     Verify profile schema, endpoint, token, and run MAC collision checks.
 vm-provisioner generate-mac [--prefix PREFIX]
     Generate a unique MAC address and verify it against all profiles and active ARP hosts.
+vm-provisioner get-image-hash [TARGET] [--update]
+    Fetch official distribution SHA256/SHA512 checksum from Debian/Ubuntu mirrors.
 ```
 
 ### Administrative Scripts
 
 | Script | Purpose | Privileges | Anchor Link |
 | :--- | :--- | :--- | :--- |
-| `admin/site-profile.sh` | Two-stage profile creator & upstream template merge | User | [`admin/site-profile.sh`](#adminsite-profilesh) |
+| `admin/site-profile.sh` | Two-stage profile creator, secrets manager & upstream merge | User | [`admin/site-profile.sh`](#adminsite-profilesh) |
 | `scripts/build-zipapp.sh` | Package `dist/vm-provisioner.pyz` (stdlib guard included) | User | [`scripts/build-zipapp.sh`](#scriptsbuild-zipappsh) |
 | `scripts/install.sh` | Install zipapp to `~/.local/bin` with `~/.bashrc.d` drop-in | User | [`scripts/install.sh`](#scriptsinstallsh) |
 | `scripts/uninstall.sh` | Clean removal of binaries (`--purge-data` removes cache) | User | [`scripts/uninstall.sh`](#scriptsuninstallsh) |
@@ -348,42 +355,133 @@ vm-provisioner generate-mac [--prefix PREFIX]
 
 ## Security Best Practices
 
-1. **Keep Secrets Out of VCS**: `site-conf/*/` is ignored by `.gitignore`. Never commit `api-token` or customized IP/MAC tables.
-2. **File Permissions**: Ensure `chmod 600 site-conf/<site>/api-token` is maintained.
-3. **Verify SSL**: Always set `verify_ssl = true` in production environments.
-4. **Isolated Storage**: Ensure ZFS datasets used for VMs do not expose sensitive host mountpoints.
-5. **Guest Security**: The default cloud-init profile enforces `ufw` firewall activation and locks password logins.
+1. **External Secrets Outside VCS**: Secrets are stored outside the repository tree in `~/.config/vm-provisioner/secrets/<site>.toml` with permissions strictly enforced at `chmod 600` (directory `0700`).
+2. **Zero-Symlinks Rule**: `vm-provisioner` avoids placing symlinks to secrets inside the repository, preventing accidental leaks during `git`, `tar -h`, or directory transfers.
+3. **Pre-Flight User Access Audit**: `validate-site` proactively checks that every Cloud-Init user has valid SSH keys or console passwords before provisioning to prevent guest lockout.
+4. **Verify SSL**: Always set `verify_ssl = true` in production environments.
+5. **Isolated Storage**: Ensure ZFS datasets used for VMs do not expose sensitive host mountpoints.
+6. **Guest Security**: The default cloud-init profile enforces `ufw` firewall activation, disables SSH password authentication, and isolates break-glass access under `/usr/local/home/`.
 
-## UID Allocation & JumpCloud Integration
+## Canonical UID / GID Architecture
 
-To prevent UID collisions between local machine administrators and centralized directory accounts (such as JumpCloud), `vm-provisioner` adheres to a strict two-zone UID partition in the `1000+` space:
+Every Linux VM provisioned by this tool strictly enforces immutable numeric UID/GID boundaries to isolate break-glass administrative access, utility accounts, and directory/human users:
 
 ```text
-0                     999 1000                 1099 1100+
-┌────────────────────────┬─────────────────────────┬─────────────────────────┐
-│ Linux System Daemons   │ Local Machine Admins    │ JumpCloud Directory     │
-│ (sshd, systemd, etc.)  │ (Break-glass / admin)   │ (All human users)       │
-│ Managed by OS / apt    │ Fixed UID: 1000 (0-99)  │ Auto-assigned: 1100...  │
-└────────────────────────┴─────────────────────────┴─────────────────────────┘
+0                     999 1000       1001                  1999 2000+
+┌────────────────────────┬──────────┬──────────────────────────┬─────────────────────────┐
+│ Linux System Daemons   │ Break-   │ Utility / Local Package  │ Human & Directory Users │
+│ (distro SYS_UID_MIN/MAX)│ Glass    │ Accounts (login.defs &   │ (JumpCloud / local >=2k)│
+│ Untouched (1 - 999)    │ UID 1000 │ adduser.conf enforced)   │ Auto-assigned: 2000...  │
+└────────────────────────┴──────────┴──────────────────────────┴─────────────────────────┘
 ```
 
-1. **System Daemons (`0 - 999`)**: Reserved strictly for OS and package manager accounts (`SYS_UID_MIN` to `SYS_UID_MAX`). Human accounts must never be placed in this range to avoid package collision and broken `systemd-logind` interactive sessions.
-2. **Local Machine Administrators (`1000 - 1099`)**: The primary administrative user (`admin`) is deterministically anchored at `UID 1000` (`admin_uid = 1000`). This block reserves 100 slots for local break-glass or automation accounts.
-3. **JumpCloud Users (`1100+`)**: In the JumpCloud Admin Console under **Settings → Organization Profile**, configure **Default UID** (or **Start UID**) to **`1100`**. JumpCloud will then automatically auto-increment all directory accounts (`1100`, `1101`, `1102`...) with **zero manual UID assignment required**.
+1. **System Daemons (`1 – 999`)**: Reserved strictly for distro packages and system daemons (`SYS_UID_MIN` to `SYS_UID_MAX`). Untouched across all provisioning stages.
+2. **Break-Glass Administrative Account (`1000`)**: The break-glass user (e.g. `admin` or `sysbreak`) is anchored at **UID 1000**.
+   - **Critical Invariant**: Its home directory **must be `/usr/local/home/<username>`** (never `/home/<username>`) so that mounting `/home` via NFS `autofs` never hides or shadows the break-glass user.
+   - Cloud-init injects `bootcmd: ["mkdir -p /usr/local/home"]` before user creation.
+3. **Non-System Utility Accounts (`1001 – 1999`)**: Enforced at boot time in `/etc/login.defs` (`UID_MIN 1001`, `UID_MAX 1999`, `GID_MIN 1001`, `GID_MAX 1999`) and `/etc/adduser.conf` (`FIRST_UID=1001`, `LAST_UID=1999`, etc.).
+4. **Human & Directory Users (`2000+`)**: All human users start at **UID 2000+**:
+   - In `provider = "none"` mode: declared local users must have UID/GID $\ge 2000$.
+   - In `provider = "jumpcloud"` mode: JumpCloud Organization settings start user allocation at UID 2000+.
 
-### Configuration
+### Identity Configuration Example
 
 In `site-conf/<site>/vm-provisioner.conf`:
 
 ```toml
-[vm]
-name = "my-vm"
-vcpus = 2
-memory_mb = 4096
-disk_gb = 64
-# Deterministic local admin account (default: 1000)
-admin_uid = 1000
-admin_gid = 1000
+[identity]
+provider = "none"
+
+[identity.breakglass_user]
+username = "admin"
+uid = 1000
+gid = 1000
+homedir = "/usr/local/home/admin"
+ssh_authorized_keys = ["ssh-ed25519 AAAAC3NzaC..."]
+
+# Local human users (strictly >= 2000)
+[[identity.local_users]]
+username = "operator"
+uid = 2000
+gid = 2000
+sudo = true
+ssh_authorized_keys = ["ssh-ed25519 AAAAC3NzaC..."]
+
+[home_storage]
+use_autofs = false
+nfs_home_export = ""
+autofs_timeout = 300
 ```
 
-## Command & CLI Reference
+---
+
+## Detailed Command & CLI Reference
+
+### `vm-provisioner create`
+- **Syntax**: `vm-provisioner create [SITE] [--output-dir DIR] [--wait] [--ssh-timeout SEC] [--stream] [--force]`
+- **Purpose**: Fully automated provisioning pipeline. Builds `cidata.iso`, streams/creates the OS disk image, attaches network and storage devices, and powers on the VM.
+- **Privileges**: User (WSL local).
+- **Example**:
+  ```bash
+  vm-provisioner create in3x-xcp-backup --stream --wait
+  ```
+
+### `vm-provisioner status`
+- **Syntax**: `vm-provisioner status [SITE]`
+- **Purpose**: Queries live execution state directly from the hypervisor. Returns exit code 0 if running, 2 otherwise.
+- **Example**:
+  ```bash
+  vm-provisioner status just-in-thyme
+  ```
+
+### `vm-provisioner destroy`
+- **Syntax**: `vm-provisioner destroy [SITE]`
+- **Purpose**: Stops and deletes the VM definition from the hypervisor. On TrueNAS, zvol disk data is preserved for safety; on XCP-ng, VM metadata is cleanly removed.
+- **Example**:
+  ```bash
+  vm-provisioner destroy just-in-thyme
+  ```
+
+### `vm-provisioner rescue`
+- **Syntax**: `vm-provisioner rescue [SITE] [--iso ISO_NAME] [--sr SR_NAME] [--revert]`
+- **Purpose**: Reboots the VM off a rescue ISO (e.g. `erasestation_26.12_1.iso` from an ISO SR), keeping the provisioned OS disk attached as `/dev/xvda` for offline forensic examination. When passed `--revert`, ejects the rescue CD, restores the OS disk as bootable, and boots back into the regular OS.
+- **Example**:
+  ```bash
+  # Boot into rescue mode
+  vm-provisioner rescue just-in-thyme --iso erasestation_26.12_1.iso
+
+  # Restore normal boot
+  vm-provisioner rescue just-in-thyme --revert
+  ```
+
+### `vm-provisioner render-iso`
+- **Syntax**: `vm-provisioner render-iso [SITE] [-o OUT.iso] [--render-only]`
+- **Purpose**: Renders NoCloud `user-data`, `meta-data`, and `network-config`. When `--render-only` is passed, prints the exact configuration to stdout without building an ISO.
+- **Example**:
+  ```bash
+  vm-provisioner render-iso just-in-thyme --render-only
+  ```
+
+### `vm-provisioner validate-site`
+- **Syntax**: `vm-provisioner validate-site [SITE]`
+- **Purpose**: Validates profile syntax, verifies credentials, and checks for MAC collisions across profiles and active network ARP caches.
+- **Example**:
+  ```bash
+  vm-provisioner validate-site just-in-thyme
+  ```
+
+### `vm-provisioner generate-mac`
+- **Syntax**: `vm-provisioner generate-mac [--prefix PREFIX]`
+- **Purpose**: Generates a random, collision-free MAC address (default prefix `52:54:00`).
+- **Example**:
+  ```bash
+  vm-provisioner generate-mac
+  ```
+
+### `vm-provisioner get-image-hash`
+- **Syntax**: `vm-provisioner get-image-hash [TARGET] [--update]`
+- **Purpose**: Queries upstream distribution mirrors (Debian/Ubuntu) for official SHA256/SHA512 checksums. If `--update` is passed, writes the checksum directly into the site profile.
+- **Example**:
+  ```bash
+  vm-provisioner get-image-hash just-in-thyme --update
+  ```

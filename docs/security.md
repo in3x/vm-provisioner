@@ -18,13 +18,15 @@ This document outlines the security architecture, threat model, permission struc
      [ XCP-ng Pool (SR) ]         [ Enterprise Network / Internet ]
 ```
 
-### Boundary 1: Operator Workstation to TrueNAS API
-- **Threat**: Interception or unauthorized issuance of TrueNAS administrative commands.
+### Boundary 1: Operator Workstation to Hypervisor Control Plane
+- **Threat**: Interception, accidental repository leaks, or unauthorized issuance of hypervisor administrative commands.
 - **Controls**:
   - API communications use TLS (HTTPS). When `verify_ssl = false` is configured for test environments, `vm-provisioner` emits a prominent security warning log on every execution.
-  - The TrueNAS API token is stored outside the configuration file in an isolated secret file (`site-conf/<site>/api-token`) with filesystem permissions enforced at `0600` (readable only by the local WSL user).
+  - **External Secrets Architecture**: Secrets (hypervisor tokens, passwords, connect keys) live outside the repository in `~/.config/vm-provisioner/secrets/<site>.toml` with permissions strictly enforced at `0600` (directory `0700`).
+  - **Zero-Symlink Rule**: No symlinks to secrets are stored inside the repository worktree. This guarantees that `git`, `tar -h`, and directory transfers never dereference or package secret files into archives or commits.
+  - **Pre-Flight User Access Audit**: During `validate-site`, `vm-provisioner` audits every user created by Cloud-Init, asserting that each user has viable SSH keys or passwords and failing fast before provisioning if an operator would be locked out on boot.
   - Site profiles (`site-conf/*/`) are permanently excluded from version control via `.gitignore`.
-  - The repository backup script (`scripts/self-backup.sh`) restricts archive permissions to `0600` because it packages `site-conf/`.
+  - The repository backup script (`scripts/self-backup.sh`) restricts archive permissions to `0600`.
 
 ### Boundary 2: Storage Plane (TrueNAS ZFS to XCP-ng SR)
 - **Threat**: Cross-tenant storage tampering or hypervisor breakout across hosts.

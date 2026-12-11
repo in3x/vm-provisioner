@@ -19,7 +19,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 TEMPLATE_DIR="$REPO_ROOT/conf"
-SITE_CONF_DIR="$REPO_ROOT/site-conf"
+USER_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/vm-provisioner"
+SITE_CONF_DIR="$USER_CONFIG_DIR/site-conf"
+# Fallback to repository site-conf/ only if user-level site-conf does not exist
+if [[ ! -d "$SITE_CONF_DIR" && -d "$REPO_ROOT/site-conf" ]]; then
+    SITE_CONF_DIR="$REPO_ROOT/site-conf"
+fi
 PROFILE_CONF="vm-provisioner.conf"
 
 show_help() {
@@ -33,9 +38,14 @@ Arguments:
                         an interactive numbered menu of site-conf/ is shown.
 
 Options:
-  -l, --list            List existing site profiles and exit.
-  -d, --diff [SITE]     Show the diff between conf/ templates and SITE's profile.
-  -h, --help            Show this help.
+  -l, --list             List existing site profiles and exit.
+  -d, --diff [SITE]      Show the diff between conf/ templates and SITE's profile.
+  -v, --validate [SITE]  Validate profile, external secrets, and Cloud-Init user access.
+  -s, --secrets [SITE]   Open or initialize external secrets file in ~/.config/vm-provisioner/secrets/.
+  -m, --migrate [SITE]   Migrate legacy site-conf/<site>/api-token to external secrets.toml.
+  -b, --backup [OUT_DIR] Package site profiles and secrets into a secure timestamped tarball.
+  -r, --restore <FILE>   Restore site profiles and secrets from a backup archive.
+  -h, --help             Show this help.
 
 Examples:
   $(basename "$0") truenas-backup-vm     # create or update that profile
@@ -99,6 +109,10 @@ create_profile() {
     mkdir -p "$dest"
     for tpl in "$TEMPLATE_DIR"/*; do
         [[ -f "$tpl" ]] || continue
+        # Do not copy secrets template into the repository
+        if [[ "$(basename "$tpl")" == "secrets.toml" ]]; then
+            continue
+        fi
         cp "$tpl" "$dest/"
         echo "[+] Initialized: $dest/$(basename "$tpl")"
     done
@@ -121,14 +135,69 @@ create_profile() {
         echo "[+] Injected upstream checksum: ${upstream_hash:0:16}..."
     fi
 
-    # Placeholder for the secret API credentials; operator fills it in, chmod 600.
-    if [[ ! -f "$dest/api-token" ]]; then
-        printf 'REPLACE_WITH_TRUENAS_API_KEY_OR_XCPNG_PASSWORD\n' > "$dest/api-token"
-        chmod 600 "$dest/api-token"
-        echo "[+] Created secret placeholder: $dest/api-token (chmod 600)"
+    # Initialize external secrets file in ~/.config/vm-provisioner/secrets/ (chmod 0600, outside repo)
+    local ext_secrets_dir="${XDG_CONFIG_HOME:-$HOME/.config}/vm-provisioner/secrets"
+    mkdir -p "$ext_secrets_dir"
+    chmod 700 "$ext_secrets_dir"
+    local ext_secrets_file="$ext_secrets_dir/$site.toml"
+    if [[ ! -f "$ext_secrets_file" ]]; then
+        cp "$TEMPLATE_DIR/secrets.toml" "$ext_secrets_file"
+        chmod 600 "$ext_secrets_file"
+        echo "[+] Initialized external secrets: $ext_secrets_file (chmod 0600, outside repo)"
     fi
     echo "[+] New site profile '$site' created from conf/ templates."
-    echo "    Edit $dest/$PROFILE_CONF and $dest/api-token before provisioning."
+    echo "    Configure non-secret specs in: $dest/$PROFILE_CONF"
+    echo "    Configure secrets in:          $ext_secrets_file (chmod 0600)"
+}
+
+# Migrate legacy credentials (site-conf/<site>/api-token) into external ~/.config/ secrets file
+migrate_secrets() {
+    local site="$1"
+    local dest="$SITE_CONF_DIR/$site"
+    local ext_secrets_dir="${XDG_CONFIG_HOME:-$HOME/.config}/vm-provisioner/secrets"
+    mkdir -p "$ext_secrets_dir"
+    chmod 700 "$ext_secrets_dir"
+    local ext_file="$ext_secrets_dir/$site.toml"
+
+    local token=""
+    local pw=""
+
+    if [[ -f "$dest/api-token" ]]; then
+        token="$(cat "$dest/api-token" | tr -d '\r\n')"
+    fi
+    if [[ -f "$dest/$PROFILE_CONF" ]]; then
+        pw="$(awk -F= '/^[[:space:]]*default_password[[:space:]]*=/ {gsub(/^[[:space:]]*["\047]|["\047][[:space:]]*$/, "", $2); print $2}' "$dest/$PROFILE_CONF" | head -n 1)"
+    fi
+
+    if [[ ! -f "$ext_file" ]]; then
+        cp "$TEMPLATE_DIR/secrets.toml" "$ext_file"
+        chmod 600 "$ext_file"
+    fi
+
+    if [[ -n "$token" ]]; then
+        python3 - "$ext_file" "$token" "$pw" <<'PYEOF'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+token = sys.argv[2]
+pw = sys.argv[3] if len(sys.argv) > 3 else ""
+
+content = path.read_text(encoding="utf-8")
+if token and "REPLACE_WITH_TRUENAS_API_KEY_OR_XCPNG_PASSWORD" in content:
+    content = content.replace("REPLACE_WITH_TRUENAS_API_KEY_OR_XCPNG_PASSWORD", token)
+if pw:
+    import re
+    content = re.sub(r'default_password\s*=\s*""', f'default_password = "{pw}"', content)
+
+path.write_text(content, encoding="utf-8")
+path.chmod(0o600)
+PYEOF
+        echo "[+] Successfully migrated credentials for '$site' to:"
+        echo "    $ext_file (chmod 0600, outside repo)"
+    else
+        echo "[i] External secrets file ready at: $ext_file"
+    fi
 }
 
 # Stage 1, Run N: merge new upstream keys into the existing site profile.
@@ -142,6 +211,13 @@ merge_profile() {
     local site_conf="$dest/$PROFILE_CONF"
 
     python3 "$SCRIPT_DIR/merge-toml.py" "$tpl" "$site_conf"
+
+    # If external secrets file is missing but legacy api-token exists, offer automatic migration
+    local ext_file="${XDG_CONFIG_HOME:-$HOME/.config}/vm-provisioner/secrets/$site.toml"
+    if [[ ! -f "$ext_file" && -f "$dest/api-token" ]]; then
+        echo "[i] Detected legacy credentials in $dest/api-token."
+        migrate_secrets "$site"
+    fi
 }
 
 show_diff() {
@@ -154,6 +230,51 @@ show_diff() {
     diff -u "$TEMPLATE_DIR/$PROFILE_CONF" "$site_conf" || true
 }
 
+backup_sites() {
+    local out_dir="${1:-${HOME}/.local/share/vm-provisioner/backups}"
+    mkdir -p "$out_dir"
+    local stamp
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    local out_file="$out_dir/vm-provisioner-sites-${stamp}.tar.gz"
+
+    echo "[*] Packaging site profiles and secrets from $USER_CONFIG_DIR..."
+    tar -czf "$out_file.tmp" \
+        -C "$USER_CONFIG_DIR" \
+        --exclude='conf' \
+        site-conf secrets
+    mv "$out_file.tmp" "$out_file"
+    chmod 600 "$out_file"
+
+    echo "[+] Backup successfully created:"
+    echo "    $out_file ($(stat -c%s "$out_file") bytes, chmod 0600)"
+    echo "    To restore on any workstation: $(basename "$0") --restore $out_file"
+}
+
+restore_sites() {
+    local archive="$1"
+    if [[ ! -f "$archive" ]]; then
+        echo "[-] Error: Backup archive '$archive' does not exist." >&2
+        exit 1
+    fi
+    echo "[*] Restoring site profiles and secrets from $archive to $USER_CONFIG_DIR..."
+    mkdir -p "$USER_CONFIG_DIR"
+    tar -xzf "$archive" -C "$USER_CONFIG_DIR"
+
+    chmod 700 "$USER_CONFIG_DIR"
+    if [[ -d "$USER_CONFIG_DIR/secrets" ]]; then
+        chmod 700 "$USER_CONFIG_DIR/secrets"
+        find "$USER_CONFIG_DIR/secrets" -type f -exec chmod 600 {} +
+    fi
+    if [[ -d "$USER_CONFIG_DIR/site-conf" ]]; then
+        find "$USER_CONFIG_DIR/site-conf" -type d -exec chmod 755 {} +
+        find "$USER_CONFIG_DIR/site-conf" -type f -exec chmod 644 {} +
+    fi
+
+    echo "[+] Successfully restored site profiles and secrets to:"
+    echo "    $USER_CONFIG_DIR"
+    echo "    Permissions enforced: secrets (0600), profiles (0644)"
+}
+
 MODE="update"
 SITE_ARG=""
 while [[ $# -gt 0 ]]; do
@@ -161,6 +282,11 @@ while [[ $# -gt 0 ]]; do
         -h|--help) show_help; exit 0 ;;
         -l|--list) list_sites; exit 0 ;;
         -d|--diff) MODE="diff"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
+        -v|--validate) MODE="validate"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
+        -s|--secrets) MODE="secrets"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
+        -m|--migrate) MODE="migrate"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
+        -b|--backup) MODE="backup"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then BACKUP_ARG="$1"; shift; fi ;;
+        -r|--restore) MODE="restore"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then RESTORE_ARG="$1"; shift; fi ;;
         -*) echo "[-] Error: Unknown option: $1" >&2; show_help; exit 1 ;;
         *)  if [[ -z "$SITE_ARG" ]]; then SITE_ARG="$1"; else echo "[-] Error: Unexpected argument: $1" >&2; exit 1; fi; shift ;;
     esac
@@ -171,6 +297,49 @@ mkdir -p "$SITE_CONF_DIR"
 if [[ "$MODE" == "diff" ]]; then
     site="$(resolve_site "$SITE_ARG")"
     show_diff "$site"
+    exit 0
+fi
+
+if [[ "$MODE" == "validate" ]]; then
+    site="$(resolve_site "$SITE_ARG")"
+    PYTHONPATH="$REPO_ROOT/src" python3 -m vm_provisioner validate-site "$site"
+    exit 0
+fi
+
+if [[ "$MODE" == "migrate" ]]; then
+    site="$(resolve_site "$SITE_ARG")"
+    migrate_secrets "$site"
+    exit 0
+fi
+
+if [[ "$MODE" == "backup" ]]; then
+    backup_sites "${BACKUP_ARG:-}"
+    exit 0
+fi
+
+if [[ "$MODE" == "restore" ]]; then
+    if [[ -z "${RESTORE_ARG:-}" ]]; then
+        echo "[-] Error: Backup archive path required: --restore <archive.tar.gz>" >&2
+        exit 1
+    fi
+    restore_sites "$RESTORE_ARG"
+    exit 0
+fi
+
+if [[ "$MODE" == "secrets" ]]; then
+    site="$(resolve_site "$SITE_ARG")"
+    ext_file="${XDG_CONFIG_HOME:-$HOME/.config}/vm-provisioner/secrets/$site.toml"
+    if [[ ! -f "$ext_file" ]]; then
+        migrate_secrets "$site"
+    fi
+    echo "[i] External secrets file: $ext_file (chmod 0600)"
+    if [[ -t 0 && -n "${EDITOR:-}" ]]; then
+        "$EDITOR" "$ext_file"
+        chmod 600 "$ext_file"
+    elif [[ -t 0 ]] && command -v nano >/dev/null 2>&1; then
+        nano "$ext_file"
+        chmod 600 "$ext_file"
+    fi
     exit 0
 fi
 
