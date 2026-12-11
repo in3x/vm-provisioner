@@ -19,6 +19,8 @@ package_reboot_if_required: false
 users:
   - default
   - name: admin
+    uid: {admin_uid}
+    gid: {admin_gid}
     sudo: ALL=(ALL) NOPASSWD:ALL
     shell: /bin/bash
     lock_passwd: {lock_passwd}

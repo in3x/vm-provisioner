@@ -353,3 +353,37 @@ vm-provisioner generate-mac [--prefix PREFIX]
 3. **Verify SSL**: Always set `verify_ssl = true` in production environments.
 4. **Isolated Storage**: Ensure ZFS datasets used for VMs do not expose sensitive host mountpoints.
 5. **Guest Security**: The default cloud-init profile enforces `ufw` firewall activation and locks password logins.
+
+## UID Allocation & JumpCloud Integration
+
+To prevent UID collisions between local machine administrators and centralized directory accounts (such as JumpCloud), `vm-provisioner` adheres to a strict two-zone UID partition in the `1000+` space:
+
+```text
+0                     999 1000                 1099 1100+
+┌────────────────────────┬─────────────────────────┬─────────────────────────┐
+│ Linux System Daemons   │ Local Machine Admins    │ JumpCloud Directory     │
+│ (sshd, systemd, etc.)  │ (Break-glass / admin)   │ (All human users)       │
+│ Managed by OS / apt    │ Fixed UID: 1000 (0-99)  │ Auto-assigned: 1100...  │
+└────────────────────────┴─────────────────────────┴─────────────────────────┘
+```
+
+1. **System Daemons (`0 - 999`)**: Reserved strictly for OS and package manager accounts (`SYS_UID_MIN` to `SYS_UID_MAX`). Human accounts must never be placed in this range to avoid package collision and broken `systemd-logind` interactive sessions.
+2. **Local Machine Administrators (`1000 - 1099`)**: The primary administrative user (`admin`) is deterministically anchored at `UID 1000` (`admin_uid = 1000`). This block reserves 100 slots for local break-glass or automation accounts.
+3. **JumpCloud Users (`1100+`)**: In the JumpCloud Admin Console under **Settings → Organization Profile**, configure **Default UID** (or **Start UID**) to **`1100`**. JumpCloud will then automatically auto-increment all directory accounts (`1100`, `1101`, `1102`...) with **zero manual UID assignment required**.
+
+### Configuration
+
+In `site-conf/<site>/vm-provisioner.conf`:
+
+```toml
+[vm]
+name = "my-vm"
+vcpus = 2
+memory_mb = 4096
+disk_gb = 64
+# Deterministic local admin account (default: 1000)
+admin_uid = 1000
+admin_gid = 1000
+```
+
+## Command & CLI Reference

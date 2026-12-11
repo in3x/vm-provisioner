@@ -102,6 +102,8 @@ class SiteConfig:
     default_password: str = ""
     nic_attach: str = ""
     sr_name: str = ""
+    admin_uid: int = 1000
+    admin_gid: int = 1000
     packages: list[str] = field(
         default_factory=lambda: ["python3", "openssh-server", "ufw"]
     )
@@ -152,6 +154,8 @@ def load_site_config(site_dir: Path, site_name: str) -> SiteConfig:
         dataset=str(st.get("dataset", "vms")),
         sparse=bool(st.get("sparse", True)),
         sr_name=str(st.get("sr_name", "")).strip(),
+        admin_uid=int(vm.get("admin_uid", 1000)),
+        admin_gid=int(vm.get("admin_gid", 1000)),
         image_url=str(img.get("url", "")),
         image_sha256=str(img.get("sha256", "")),
         vm_name=str(vm.get("name", f"{site_name}-vm")),
@@ -213,6 +217,10 @@ def validate_site_config(cfg: SiteConfig) -> None:
         problems.append("vm.mac_address is required (Netplan matches on MAC)")
     if cfg.net_mode == "static" and not cfg.ip:
         problems.append("network.ip is required when network.mode = 'static'")
+    if cfg.admin_uid < 1000:
+        problems.append(
+            f"vm.admin_uid ({cfg.admin_uid}) must be >= 1000. UIDs 0-999 are reserved for Linux system daemons."
+        )
     if cfg.vcpus < 1 or cfg.memory_mb < 256 or cfg.disk_gb < 8:
         problems.append(
             "vm sizing below minimum (vcpus>=1, memory_mb>=256, disk_gb>=8)"

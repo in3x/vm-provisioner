@@ -186,6 +186,8 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         chpasswd_block=chpasswd_block,
         ssh_pwauth="true" if not cfg.disable_password_auth else "false",
         mounts_block=mounts_block,
+        admin_uid=cfg.admin_uid,
+        admin_gid=cfg.admin_gid,
         password_cmds="\n".join(password_cmds),
         firewall_cmds="\n".join(firewall_cmds),
         hardening_cmds="\n".join(hardening_cmds),

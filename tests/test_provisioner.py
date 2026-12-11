@@ -53,6 +53,8 @@ def make_site_dir(root: Path, site: str = "test-vm", **overrides) -> Path:
         "endpoint": "https://truenas.test.lan",
         "token": "test-token-123",
         "image_sha256": "a" * 64,
+        "admin_uid": 1000,
+        "admin_gid": 1000,
     }
     values.update(overrides)
     (d / "api-token").write_text(values["token"] + "\n", encoding="utf-8")
@@ -80,6 +82,8 @@ vcpus = 2
 memory_mb = 4096
 disk_gb = 64
 mac_address = "{values.get("mac_address", "02:11:22:33:44:55")}"
+admin_uid = {values["admin_uid"]}
+admin_gid = {values["admin_gid"]}
 
 [network]
 mode = "static"
@@ -168,6 +172,19 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(len(cfg.mounts), 1)
         self.assertEqual(cfg.mounts[0]["target"], "/var/backups/borg-repo")
         self.assertEqual(cfg.instance_id, "vm-provisioner-test-vm-test-vm")
+        self.assertEqual(cfg.admin_uid, 1000)
+        self.assertEqual(cfg.admin_gid, 1000)
+
+    def test_load_profile_with_custom_admin_uid(self):
+        site_dir = make_site_dir(self.tmp, "custom-uid", admin_uid=1050, admin_gid=1050)
+        cfg = load_cfg(site_dir)
+        self.assertEqual(cfg.admin_uid, 1050)
+        self.assertEqual(cfg.admin_gid, 1050)
+
+    def test_admin_uid_below_1000_fails_validation(self):
+        site_dir = make_site_dir(self.tmp, "bad-uid", admin_uid=999)
+        with self.assertRaises(ValueError, msg="admin_uid < 1000 must fail validation"):
+            load_cfg(site_dir)
 
     def test_missing_token_fails_validation(self):
         (self.site_dir / "api-token").write_text("", encoding="utf-8")
@@ -242,6 +259,12 @@ class TestCloudInitRendering(unittest.TestCase):
         self.assertIn("lock_passwd: false", ud)
         self.assertIn("disable_root: false", ud)
         self.assertIn("ssh_pwauth: true", ud)
+
+    def test_user_data_includes_uid_and_gid(self):
+        files = render_all(self.cfg)
+        ud = files["user-data"]
+        self.assertIn("uid: 1000", ud)
+        self.assertIn("gid: 1000", ud)
 
     def test_meta_data(self):
         files = render_all(self.cfg)
