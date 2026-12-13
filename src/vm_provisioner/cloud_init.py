@@ -106,8 +106,11 @@ def render_network_config(cfg: SiteConfig, template: str) -> str:
 
 def render_user_data(cfg: SiteConfig, template: str) -> str:
     bg = cfg.identity.breakglass_user
-    lock_passwd_val = "false" if cfg.default_password else "true"
-    disable_root_val = "false" if cfg.default_password else "true"
+    is_diceware = str(cfg.default_password).strip().lower() == "diceware" or bool(
+        cfg.raw.get("hardening", {}).get("diceware_console", False)
+    )
+    lock_passwd_val = "false" if (cfg.default_password or is_diceware) else "true"
+    disable_root_val = "false" if (cfg.default_password and not is_diceware) else "true"
 
     # Auto-inject hypervisor guest utilities if packages are requested
     packages = list(cfg.packages)
@@ -189,7 +192,16 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     else:
         mounts_block = "# mounts: none configured initially (set up post-provisioning)"
 
-    if cfg.default_password:
+    if is_diceware:
+        from .diceware_payload import get_diceware_write_files
+
+        write_files_block = get_diceware_write_files(bg.username)
+        chpasswd_block = "# chpasswd: dynamic Diceware password generated on first boot"
+        password_cmds = [
+            "  - /usr/local/bin/setup-first-boot-creds.sh",
+        ]
+    elif cfg.default_password:
+        write_files_block = ""
         password = cfg.default_password
         chpasswd_block = (
             f"chpasswd:\n"
@@ -209,6 +221,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
                 "  - sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config"
             )
     else:
+        write_files_block = ""
         chpasswd_block = "# chpasswd: none (passwords disabled/locked, SSH key-only)"
         password_cmds = [
             "  - passwd -l root 2>/dev/null || true",
@@ -248,6 +261,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         chpasswd_block=chpasswd_block,
         ssh_pwauth="true" if not cfg.disable_password_auth else "false",
         mounts_block=mounts_block,
+        write_files_block=write_files_block,
         admin_uid=cfg.admin_uid,
         admin_gid=cfg.admin_gid,
         agent_cmds="\n".join(agent_cmds),
@@ -270,11 +284,36 @@ def render_all(
     instance_id: str | None = None,
 ) -> dict[str, str]:
     """Render all three NoCloud seed files; returns {filename: content}."""
-    user_tpl = (template_dir / "user-data.tpl").read_text(encoding="utf-8")
-    meta_tpl = (template_dir / "meta-data.tpl").read_text(encoding="utf-8")
-    net_tpl = (template_dir / "network-config.tpl").read_text(encoding="utf-8")
+    site_user_data = cfg.path / "user-data"
+    site_user_tpl = cfg.path / "user-data.tpl"
+    site_meta_tpl = cfg.path / "meta-data.tpl"
+    site_net_tpl = cfg.path / "network-config.tpl"
+
+    if site_user_data.is_file():
+        user_content = site_user_data.read_text(encoding="utf-8")
+    else:
+        user_tpl_path = (
+            site_user_tpl
+            if site_user_tpl.is_file()
+            else (template_dir / "user-data.tpl")
+        )
+        user_tpl = user_tpl_path.read_text(encoding="utf-8")
+        user_content = render_user_data(cfg, user_tpl)
+
+    meta_tpl_path = (
+        site_meta_tpl if site_meta_tpl.is_file() else (template_dir / "meta-data.tpl")
+    )
+    meta_tpl = meta_tpl_path.read_text(encoding="utf-8")
+
+    net_tpl_path = (
+        site_net_tpl
+        if site_net_tpl.is_file()
+        else (template_dir / "network-config.tpl")
+    )
+    net_tpl = net_tpl_path.read_text(encoding="utf-8")
+
     return {
-        "user-data": render_user_data(cfg, user_tpl),
+        "user-data": user_content,
         "meta-data": render_meta_data(cfg, meta_tpl, instance_id),
         "network-config": render_network_config(cfg, net_tpl),
     }

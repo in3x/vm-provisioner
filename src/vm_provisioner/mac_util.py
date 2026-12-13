@@ -103,6 +103,28 @@ def get_active_network_macs() -> dict[str, str]:
     return macs
 
 
+def sweep_subnet_ips(subnet_prefix: str, max_workers: int = 64) -> None:
+    """Send rapid parallel ICMP echo requests across a /24 subnet to refresh ARP tables."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ping_one(i: int) -> None:
+        try:
+            subprocess.run(
+                ["ping", "-c", "1", "-W", "1", f"{subnet_prefix}.{i}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            list(ex.map(ping_one, range(1, 255)))
+    except (OSError, RuntimeError) as exc:
+        log.debug("Subnet sweep error: %s", exc)
+
+
 def probe_ip_mac(ip: str) -> str | None:
     """Send a single ICMP ping to refresh ARP cache, then check who answers.
 

@@ -485,3 +485,23 @@ autofs_timeout = 300
   ```bash
   vm-provisioner get-image-hash just-in-thyme --update
   ```
+
+### `vm-provisioner show-path`
+- **Syntax**: `vm-provisioner show-path [SITE]`
+- **Purpose**: Displays the exact filesystem locations for a site profile's directory, `vm-provisioner.conf`, external secrets file, and generated artifacts without needing deep filesystem knowledge.
+- **Example**:
+  ```bash
+  vm-provisioner show-path just-in-thyme
+  ```
+
+### `vm-provisioner edit`
+- **Syntax**: `vm-provisioner edit [SITE] [--secrets]`
+- **Purpose**: Opens the site's `vm-provisioner.conf` (or external secrets file if `--secrets` is passed) in `$EDITOR` (or `nano`/`vim`), eliminating the need to memorize XDG directory paths.
+- **Example**:
+  ```bash
+  # Edit main machine configuration
+  vm-provisioner edit just-in-thyme
+
+  # Edit hypervisor credentials and console passwords
+  vm-provisioner edit just-in-thyme --secrets
+  ```

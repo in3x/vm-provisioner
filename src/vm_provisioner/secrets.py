@@ -189,10 +189,18 @@ def audit_user_access(
     # 2. Break-glass admin user audit
     bg = cfg.identity.breakglass_user
     bg_has_key = bool(bg.ssh_authorized_keys)
+    is_diceware = (
+        str(cfg.default_password).strip().lower() == "diceware"
+        or str(secrets.default_password).strip().lower() == "diceware"
+        or bool(
+            getattr(cfg, "raw", {}).get("hardening", {}).get("diceware_console", False)
+        )
+    )
     bg_has_pw = bool(
         secrets.passwords.get(bg.username)
         or secrets.default_password
         or cfg.default_password
+        or is_diceware
     )
 
     records.append(

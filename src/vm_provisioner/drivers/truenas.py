@@ -561,15 +561,91 @@ class TrueNASDriver(BaseDriver):
 
             # If IP is blank (DHCP mode), attempt dynamic discovery from network ARP table
             if not target_ip:
+                from ..mac_util import sweep_subnet_ips
+
+                host = (
+                    urllib.parse.urlparse(self.cfg.endpoint).hostname
+                    or self.cfg.endpoint
+                )
+                subnet_prefix = host.rsplit(".", 1)[0] if "." in host else "192.168.21"
+
+                # 1. Sweep from local WSL
+                sweep_subnet_ips(subnet_prefix)
                 active_macs = get_active_network_macs()
                 discovered = active_macs.get(self.cfg.mac_address.lower())
                 if discovered:
                     target_ip = discovered
+                    self.cfg.ip = target_ip
                     log.info(
                         "Discovered guest IP %s for MAC %s via network ARP cache.",
                         target_ip,
                         self.cfg.mac_address,
                     )
+
+            if not target_ip:
+                try:
+                    import subprocess
+
+                    host = (
+                        urllib.parse.urlparse(self.cfg.endpoint).hostname
+                        or self.cfg.endpoint
+                    )
+                    subnet_prefix = (
+                        host.rsplit(".", 1)[0] if "." in host else "192.168.21"
+                    )
+                    # Fast parallel sweep on TrueNAS host over bridge
+                    sweep_remote = (
+                        f'python3 -c "import subprocess, concurrent.futures; '
+                        f"list(concurrent.futures.ThreadPoolExecutor(max_workers=64).map("
+                        f"lambda i: subprocess.run(['ping', '-c', '1', '-W', '1', f'{subnet_prefix}.{{i}}'], "
+                        f'stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), range(1, 255)))" 2>/dev/null; '
+                        f"ip neigh show"
+                    )
+                    res = subprocess.run(
+                        [
+                            "ssh",
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            "ConnectTimeout=5",
+                            f"root@{host}",
+                            sweep_remote,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        for line in res.stdout.splitlines():
+                            parts = line.split()
+                            if len(parts) >= 4 and ":" in parts[3]:
+                                arp_ip, arp_mac = parts[0], parts[3].lower()
+                                if arp_mac == self.cfg.mac_address.lower():
+                                    target_ip = arp_ip
+                                    self.cfg.ip = target_ip
+                                    log.info(
+                                        "Discovered guest IP %s for MAC %s via TrueNAS host ARP cache.",
+                                        target_ip,
+                                        self.cfg.mac_address,
+                                    )
+                                    break
+                            elif "lladdr" in parts:
+                                idx = parts.index("lladdr")
+                                if idx + 1 < len(parts):
+                                    arp_ip = parts[0]
+                                    arp_mac = parts[idx + 1].lower()
+                                    if arp_mac == self.cfg.mac_address.lower():
+                                        target_ip = arp_ip
+                                        self.cfg.ip = target_ip
+                                        log.info(
+                                            "Discovered guest IP %s for MAC %s via TrueNAS host ip neigh.",
+                                            target_ip,
+                                            self.cfg.mac_address,
+                                        )
+                                        break
+                except (subprocess.SubprocessError, OSError):
+                    pass
 
             if target_ip:
                 try:

@@ -223,7 +223,19 @@ class XCPngDriver(BaseDriver):
                 f"Available networks: {', '.join(sorted(available))}"
             )
 
-        # Default: network with attached physical interfaces (PIFs)
+        # Default: network with management PIF or active IP PIF
+        try:
+            pifs: dict[str, dict[str, Any]] = self._xapi_call(
+                proxy, "PIF.get_all_records", session
+            )
+            for pif in pifs.values():
+                if pif.get("management") or pif.get("IP"):
+                    net_ref = pif.get("network")
+                    if net_ref in networks:
+                        return net_ref, networks[net_ref]
+        except (DriverError, xmlrpc.client.Error, OSError) as exc:
+            log.debug("PIF management lookup skipped: %s", exc)
+
         for ref, net in networks.items():
             if net.get("PIFs"):
                 return ref, net
@@ -236,10 +248,20 @@ class XCPngDriver(BaseDriver):
     def _find_template(
         self, proxy: xmlrpc.client.ServerProxy, session: str
     ) -> tuple[str, dict[str, Any]]:
-        """Locate base VM template ('Other install media' or generic Linux)."""
+        """Locate base VM template ('Debian Bookworm 12', 'Other install media', or generic Linux)."""
         vms: dict[str, dict[str, Any]] = self._xapi_call(
             proxy, "VM.get_all_records", session
         )
+        if "debian" in self.cfg.image_url.lower() and (
+            "12" in self.cfg.image_url or "bookworm" in self.cfg.image_url
+        ):
+            for ref, vm in vms.items():
+                if (
+                    vm.get("is_a_template")
+                    and "bookworm" in vm.get("name_label", "").lower()
+                ):
+                    return ref, vm
+
         for ref, vm in vms.items():
             if (
                 vm.get("is_a_template")
@@ -274,31 +296,40 @@ class XCPngDriver(BaseDriver):
             file_size,
         )
 
-        try:
-            with open(file_path, "rb") as f:
-                req = urllib.request.Request(url, data=f, method="PUT")
-                req.add_header("Content-Type", "application/octet-stream")
-                req.add_header("Content-Length", str(file_size))
-                with urllib.request.urlopen(
-                    req, timeout=3600, context=self._ctx
-                ) as resp:
-                    log.info(
-                        "Uploaded %s to XCP-ng VDI %s (HTTP %s)",
-                        file_path.name,
-                        vdi_ref,
-                        resp.status,
+        max_retries = 2
+        for attempt in range(1, max_retries + 1):
+            try:
+                with open(file_path, "rb") as f:
+                    req = urllib.request.Request(url, data=f, method="PUT")
+                    req.add_header("Content-Type", "application/octet-stream")
+                    req.add_header("Content-Length", str(file_size))
+                    with urllib.request.urlopen(
+                        req, timeout=3600, context=self._ctx
+                    ) as resp:
+                        log.info(
+                            "Uploaded %s to XCP-ng VDI %s (HTTP %s)",
+                            file_path.name,
+                            vdi_ref,
+                            resp.status,
+                        )
+                        return
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")[:500]
+                raise DriverError(
+                    f"HTTP PUT /import_raw_vdi failed (HTTP {exc.code}): {detail}\n"
+                    f"Check XCP-ng host storage, network, and permissions."
+                ) from exc
+            except Exception as exc:
+                if attempt < max_retries:
+                    log.warning(
+                        "Stream attempt %d failed (%s); retrying in 3s...", attempt, exc
                     )
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            raise DriverError(
-                f"HTTP PUT /import_raw_vdi failed (HTTP {exc.code}): {detail}\n"
-                f"Check XCP-ng host storage, network, and permissions."
-            ) from exc
-        except Exception as exc:
-            raise DriverError(
-                f"Failed to stream {file_path.name} to XCP-ng VDI: {exc}\n"
-                f"Ensure XCP-ng endpoint '{self.cfg.endpoint}' is accessible."
-            ) from exc
+                    time.sleep(3)
+                    continue
+                raise DriverError(
+                    f"Failed to stream {file_path.name} to XCP-ng VDI: {exc}\n"
+                    f"Ensure XCP-ng endpoint '{self.cfg.endpoint}' is accessible."
+                ) from exc
 
     # ------------------------------------------------------------- MAC checking
     def check_mac_in_use(self, mac: str) -> str | None:
@@ -406,7 +437,7 @@ class XCPngDriver(BaseDriver):
                 "VM.set_HVM_boot_params",
                 session,
                 vm_ref,
-                {"firmware": "uefi"},
+                {"firmware": "uefi", "order": "cdn"},
             )
             try:
                 self._xapi_call(
@@ -487,14 +518,14 @@ class XCPngDriver(BaseDriver):
             )
             self._upload_vdi_data(session, seed_vdi_ref, cidata_iso)
 
-            # Attach seed disk VBD (device 1, non-bootable)
+            # Attach seed CD-ROM VBD (device 3, non-bootable CD-ROM)
             seed_vbd_rec = {
                 "VM": vm_ref,
                 "VDI": seed_vdi_ref,
-                "userdevice": "1",
+                "userdevice": "3",
                 "bootable": False,
                 "mode": "RO",
-                "type": "Disk",
+                "type": "CD",
                 "empty": False,
                 "other_config": {},
                 "qos_algorithm_type": "",
@@ -605,6 +636,7 @@ class XCPngDriver(BaseDriver):
                                 for k, val in networks.items():
                                     if "ip" in k.lower() and not val.startswith("127."):
                                         target_ip = val
+                                        self.cfg.ip = target_ip
                                         log.info(
                                             "Discovered guest IP %s via XenAPI guest metrics.",
                                             target_ip,
@@ -613,17 +645,77 @@ class XCPngDriver(BaseDriver):
                 except (DriverError, xmlrpc.client.Error, OSError) as exc:
                     log.debug("Guest metrics lookup skipped: %s", exc)
 
-            # Fallback to local network ARP table scan
+            # Fallback to network sweep and ARP / neighbor cache scan
             if not target_ip:
+                from ..mac_util import sweep_subnet_ips
+
+                host = (
+                    urllib.parse.urlparse(self.cfg.endpoint).hostname
+                    or self.cfg.endpoint
+                )
+                subnet_prefix = host.rsplit(".", 1)[0] if "." in host else "192.168.21"
+                sweep_subnet_ips(subnet_prefix)
+
                 active_macs = get_active_network_macs()
                 discovered = active_macs.get(self.cfg.mac_address.lower())
                 if discovered:
                     target_ip = discovered
+                    self.cfg.ip = target_ip
                     log.info(
                         "Discovered guest IP %s for MAC %s via network ARP cache.",
                         target_ip,
                         self.cfg.mac_address,
                     )
+
+            if not target_ip:
+                try:
+                    import subprocess
+
+                    res = subprocess.run(
+                        [
+                            "ssh",
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            "ConnectTimeout=3",
+                            "root@192.168.21.12",
+                            "ip neigh show",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        for line in res.stdout.splitlines():
+                            parts = line.split()
+                            if len(parts) >= 4 and ":" in parts[3]:
+                                arp_ip, arp_mac = parts[0], parts[3].lower()
+                                if arp_mac == self.cfg.mac_address.lower():
+                                    target_ip = arp_ip
+                                    self.cfg.ip = target_ip
+                                    log.info(
+                                        "Discovered guest IP %s for MAC %s via TrueNAS neighbor cache.",
+                                        target_ip,
+                                        self.cfg.mac_address,
+                                    )
+                                    break
+                            elif "lladdr" in parts:
+                                idx = parts.index("lladdr")
+                                if idx + 1 < len(parts):
+                                    arp_ip = parts[0]
+                                    arp_mac = parts[idx + 1].lower()
+                                    if arp_mac == self.cfg.mac_address.lower():
+                                        target_ip = arp_ip
+                                        self.cfg.ip = target_ip
+                                        log.info(
+                                            "Discovered guest IP %s for MAC %s via TrueNAS neighbor cache.",
+                                            target_ip,
+                                            self.cfg.mac_address,
+                                        )
+                                        break
+                except (subprocess.SubprocessError, OSError):
+                    pass
 
             if target_ip:
                 try:

@@ -39,9 +39,11 @@ Arguments:
 
 Options:
   -l, --list             List existing site profiles and exit.
+  -p, --path [SITE]      Show exact filesystem locations for SITE's profile and secrets.
+  -e, --edit [SITE]      Open profile configuration in \$EDITOR (or nano/vim).
+  -s, --secrets [SITE]   Open or initialize external secrets file in ~/.config/vm-provisioner/secrets/.
   -d, --diff [SITE]      Show the diff between conf/ templates and SITE's profile.
   -v, --validate [SITE]  Validate profile, external secrets, and Cloud-Init user access.
-  -s, --secrets [SITE]   Open or initialize external secrets file in ~/.config/vm-provisioner/secrets/.
   -m, --migrate [SITE]   Migrate legacy site-conf/<site>/api-token to external secrets.toml.
   -b, --backup [OUT_DIR] Package site profiles and secrets into a secure timestamped tarball.
   -r, --restore <FILE>   Restore site profiles and secrets from a backup archive.
@@ -49,7 +51,10 @@ Options:
 
 Examples:
   $(basename "$0") truenas-backup-vm     # create or update that profile
-  $(basename "$0")                        # interactive menu
+  $(basename "$0") --edit                # interactive menu to pick and edit a profile
+  $(basename "$0") -e truenas-backup-vm  # open profile config in editor
+  $(basename "$0") -p truenas-backup-vm  # display file paths for config & secrets
+  $(basename "$0") -s truenas-backup-vm  # edit external secrets file
   $(basename "$0") --list
 EOF
 }
@@ -220,6 +225,74 @@ merge_profile() {
     fi
 }
 
+open_editor() {
+    local target_file="$1"
+    local editor_cmd="${EDITOR:-}"
+    if [[ -z "$editor_cmd" ]]; then
+        for cmd in nano vim vi zed code; do
+            if command -v "$cmd" >/dev/null 2>&1; then
+                editor_cmd="$cmd"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$editor_cmd" ]]; then
+        echo "[-] Error: No editor found in PATH. Please set \$EDITOR or install nano/vim." >&2
+        return 1
+    fi
+    "$editor_cmd" "$target_file"
+}
+
+show_path() {
+    local site="$1"
+    local dest="$SITE_CONF_DIR/$site"
+    local site_conf="$dest/$PROFILE_CONF"
+    local ext_secrets_dir="${XDG_CONFIG_HOME:-$HOME/.config}/vm-provisioner/secrets"
+    local ext_secrets_file="$ext_secrets_dir/$site.toml"
+    local artifacts_dir="$dest/artifacts"
+
+    echo "===================================================================="
+    echo " Site Profile Locations: $site"
+    echo "===================================================================="
+    echo "  Profile Directory : $dest"
+    echo "  Configuration     : $site_conf"
+    if [[ -f "$site_conf" ]]; then
+        echo "                      [exists, $(stat -c%s "$site_conf" 2>/dev/null || echo 0) bytes]"
+    else
+        echo "                      [not created yet]"
+    fi
+    echo "  Secrets           : $ext_secrets_file"
+    if [[ -f "$ext_secrets_file" ]]; then
+        echo "                      [exists, $(stat -c%s "$ext_secrets_file" 2>/dev/null || echo 0) bytes, chmod 0600]"
+    else
+        echo "                      [not created yet]"
+    fi
+    echo "  Artifacts (ISOs)  : $artifacts_dir"
+    echo "===================================================================="
+    echo " Quick actions:"
+    echo "  Edit config       : $(basename "$0") --edit $site"
+    echo "  Edit secrets      : $(basename "$0") --secrets $site"
+    echo "  Validate          : $(basename "$0") --validate $site"
+    echo "===================================================================="
+}
+
+edit_profile() {
+    local site="$1"
+    local dest="$SITE_CONF_DIR/$site"
+    local site_conf="$dest/$PROFILE_CONF"
+
+    if [[ ! -f "$site_conf" ]]; then
+        echo "[i] Profile '$site' does not exist yet. Initializing from template..."
+        create_profile "$site"
+    fi
+
+    echo "===================================================================="
+    echo " Editing Site Configuration: $site"
+    echo " File: $site_conf"
+    echo "===================================================================="
+    open_editor "$site_conf"
+}
+
 show_diff() {
     local site="$1"
     local site_conf="$SITE_CONF_DIR/$site/$PROFILE_CONF"
@@ -275,12 +348,15 @@ restore_sites() {
     echo "    Permissions enforced: secrets (0600), profiles (0644)"
 }
 
-MODE="update"
-SITE_ARG=""
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    MODE="update"
+    SITE_ARG=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help) show_help; exit 0 ;;
         -l|--list) list_sites; exit 0 ;;
+        -p|--path|--location) MODE="path"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
+        -e|--edit) MODE="edit"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
         -d|--diff) MODE="diff"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
         -v|--validate) MODE="validate"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
         -s|--secrets) MODE="secrets"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then SITE_ARG="$1"; shift; fi ;;
@@ -293,6 +369,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p "$SITE_CONF_DIR"
+
+if [[ "$MODE" == "path" ]]; then
+    site="$(resolve_site "$SITE_ARG")"
+    show_path "$site"
+    exit 0
+fi
+
+if [[ "$MODE" == "edit" ]]; then
+    site="$(resolve_site "$SITE_ARG")"
+    edit_profile "$site"
+    exit 0
+fi
 
 if [[ "$MODE" == "diff" ]]; then
     site="$(resolve_site "$SITE_ARG")"
@@ -332,14 +420,13 @@ if [[ "$MODE" == "secrets" ]]; then
     if [[ ! -f "$ext_file" ]]; then
         migrate_secrets "$site"
     fi
-    echo "[i] External secrets file: $ext_file (chmod 0600)"
-    if [[ -t 0 && -n "${EDITOR:-}" ]]; then
-        "$EDITOR" "$ext_file"
-        chmod 600 "$ext_file"
-    elif [[ -t 0 ]] && command -v nano >/dev/null 2>&1; then
-        nano "$ext_file"
-        chmod 600 "$ext_file"
-    fi
+    echo "===================================================================="
+    echo " Editing External Secrets: $site"
+    echo " File: $ext_file (chmod 0600)"
+    echo "===================================================================="
+    open_editor "$ext_file"
+    chmod 600 "$ext_file" 2>/dev/null || true
+    echo "[+] Secrets saved and secured (chmod 0600)."
     exit 0
 fi
 
@@ -369,4 +456,14 @@ if [[ -d "$SITE_CONF_DIR/$site" && -f "$SITE_CONF_DIR/$site/$PROFILE_CONF" ]]; t
     merge_profile "$site"
 else
     create_profile "$site"
+fi
+
+echo ""
+show_path "$site"
+if [[ -t 0 ]]; then
+    read -rp "Open $PROFILE_CONF in editor now? [y/N]: " open_now
+    if [[ "$open_now" =~ ^[Yy]$ ]]; then
+        open_editor "$SITE_CONF_DIR/$site/$PROFILE_CONF"
+    fi
+fi
 fi

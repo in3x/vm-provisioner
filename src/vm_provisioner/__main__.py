@@ -225,6 +225,83 @@ def cmd_generate_mac(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_show_path(args: argparse.Namespace) -> int:
+    custom_root = (
+        args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
+    )
+    site = resolve_site(args.site, custom_root)
+    site_dir = site_path(site, custom_root)
+    conf_path = site_dir / "vm-provisioner.conf"
+    from .secrets import get_external_secrets_dir
+
+    secrets_file = get_external_secrets_dir() / f"{site}.toml"
+    artifacts_dir = site_dir / "artifacts"
+
+    print("====================================================================")
+    print(f" Site Profile Locations: {site}")
+    print("====================================================================")
+    print(f"  Profile Directory : {site_dir}")
+    print(f"  Configuration     : {conf_path}")
+    if conf_path.is_file():
+        print(f"                      [exists, {conf_path.stat().st_size} bytes]")
+    else:
+        print("                      [not created yet]")
+    print(f"  Secrets           : {secrets_file}")
+    if secrets_file.is_file():
+        print(
+            f"                      [exists, {secrets_file.stat().st_size} bytes, chmod 0600]"
+        )
+    else:
+        print("                      [not created yet]")
+    print(f"  Artifacts (ISOs)  : {artifacts_dir}")
+    print("====================================================================")
+    return 0
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    import os
+    import shutil
+    import subprocess
+
+    custom_root = (
+        args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
+    )
+    site = resolve_site(args.site, custom_root)
+    site_dir = site_path(site, custom_root)
+    from .secrets import get_external_secrets_dir
+
+    if getattr(args, "secrets", False):
+        target_file = get_external_secrets_dir() / f"{site}.toml"
+        label = "Secrets"
+    else:
+        target_file = site_dir / "vm-provisioner.conf"
+        label = "Configuration"
+
+    editor = os.environ.get("EDITOR")
+    if not editor:
+        for candidate in ("nano", "vim", "vi", "zed", "code"):
+            if shutil.which(candidate):
+                editor = candidate
+                break
+
+    if not editor:
+        print(
+            "[-] Error: No editor found in PATH. Please set $EDITOR or install nano/vim.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print("====================================================================")
+    print(f" Opening {label} for site '{site}':")
+    print(f"   {target_file}")
+    print("====================================================================")
+
+    res = subprocess.run([editor, str(target_file)], check=False)
+    if getattr(args, "secrets", False) and target_file.is_file():
+        target_file.chmod(0o600)
+    return res.returncode
+
+
 def cmd_get_image_hash(args: argparse.Namespace) -> int:
     custom_root = (
         args.site_conf_dir.parent if getattr(args, "site_conf_dir", None) else None
@@ -431,6 +508,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Automatically write the fetched checksum into site-conf/<site>/vm-provisioner.conf",
     )
     sp.set_defaults(func=cmd_get_image_hash)
+
+    sp = sub.add_parser(
+        "show-path",
+        help="Display exact filesystem locations for a site profile and secrets",
+    )
+    add_site(sp)
+    sp.set_defaults(func=cmd_show_path)
+
+    sp = sub.add_parser(
+        "edit",
+        help="Open site configuration or external secrets file in $EDITOR",
+    )
+    add_site(sp)
+    sp.add_argument(
+        "--secrets",
+        action="store_true",
+        help="Open external secrets file instead of vm-provisioner.conf",
+    )
+    sp.set_defaults(func=cmd_edit)
 
     return p
 
