@@ -22,11 +22,17 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 
 
 def _default_template_dir() -> Path:
-    """cloud-init/ next to site-conf/ in the source tree, else ./cloud-init."""
-    candidate = SCRIPT_DIR.parent.parent / "cloud-init"
-    if candidate.is_dir():
-        return candidate
-    return Path.cwd() / "cloud-init"
+    """Resolve cloud-init/ directory across candidate locations."""
+    candidates = [
+        Path.home() / ".config" / "vm-provisioner" / "cloud-init",
+        SCRIPT_DIR.parent.parent / "cloud-init",
+        Path.home() / ".local" / "lib" / "vm-provisioner" / "cloud-init",
+        Path.cwd() / "cloud-init",
+    ]
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return candidates[0]
 
 
 REPO_ROOT = _default_template_dir().parent
@@ -278,39 +284,78 @@ def render_meta_data(
     return template.format(instance_id=inst_id, hostname=cfg.hostname)
 
 
+def load_template_text(
+    name: str,
+    cfg: SiteConfig | None = None,
+    template_dir: Path | None = None,
+) -> str:
+    """Load template text supporting site overrides, filesystem paths, and bundled zipapp templates."""
+    # 1. Direct site override: site-conf/<site>/<name> (e.g. user-data or user-data.tpl)
+    if cfg and cfg.path:
+        direct = cfg.path / name
+        if direct.is_file():
+            return direct.read_text(encoding="utf-8")
+        tpl_name = f"{name}.tpl" if not name.endswith(".tpl") else name
+        direct_tpl = cfg.path / tpl_name
+        if direct_tpl.is_file():
+            return direct_tpl.read_text(encoding="utf-8")
+    else:
+        tpl_name = f"{name}.tpl" if not name.endswith(".tpl") else name
+
+    # 2. Explicit template_dir if passed and exists
+    if template_dir and (template_dir / tpl_name).is_file():
+        return (template_dir / tpl_name).read_text(encoding="utf-8")
+
+    # 3. Candidate filesystem paths
+    candidates = [
+        Path.home() / ".config" / "vm-provisioner" / "cloud-init" / tpl_name,
+        Path.home() / ".local" / "lib" / "vm-provisioner" / "cloud-init" / tpl_name,
+        Path.home()
+        / ".local"
+        / "lib"
+        / "vm-provisioner"
+        / "src"
+        / "vm_provisioner"
+        / "templates"
+        / tpl_name,
+        SCRIPT_DIR.parent.parent / "cloud-init" / tpl_name,
+        Path.cwd() / "cloud-init" / tpl_name,
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c.read_text(encoding="utf-8")
+
+    # 4. In-package bundled template (works from inside zipapp anywhere!)
+    try:
+        import pkgutil
+
+        data = pkgutil.get_data("vm_provisioner", f"templates/{tpl_name}")
+        if data:
+            return data.decode("utf-8")
+    except (OSError, RuntimeError) as exc:
+        log.debug("Package template lookup skipped: %s", exc)
+
+    raise FileNotFoundError(
+        f"Cloud-init template '{tpl_name}' not found. "
+        f"Checked site config, filesystem paths, and bundled package templates."
+    )
+
+
 def render_all(
     cfg: SiteConfig,
     template_dir: Path = TEMPLATE_DIR,
     instance_id: str | None = None,
 ) -> dict[str, str]:
     """Render all three NoCloud seed files; returns {filename: content}."""
-    site_user_data = cfg.path / "user-data"
-    site_user_tpl = cfg.path / "user-data.tpl"
-    site_meta_tpl = cfg.path / "meta-data.tpl"
-    site_net_tpl = cfg.path / "network-config.tpl"
-
-    if site_user_data.is_file():
+    site_user_data = cfg.path / "user-data" if cfg and cfg.path else None
+    if site_user_data and site_user_data.is_file():
         user_content = site_user_data.read_text(encoding="utf-8")
     else:
-        user_tpl_path = (
-            site_user_tpl
-            if site_user_tpl.is_file()
-            else (template_dir / "user-data.tpl")
-        )
-        user_tpl = user_tpl_path.read_text(encoding="utf-8")
+        user_tpl = load_template_text("user-data.tpl", cfg, template_dir)
         user_content = render_user_data(cfg, user_tpl)
 
-    meta_tpl_path = (
-        site_meta_tpl if site_meta_tpl.is_file() else (template_dir / "meta-data.tpl")
-    )
-    meta_tpl = meta_tpl_path.read_text(encoding="utf-8")
-
-    net_tpl_path = (
-        site_net_tpl
-        if site_net_tpl.is_file()
-        else (template_dir / "network-config.tpl")
-    )
-    net_tpl = net_tpl_path.read_text(encoding="utf-8")
+    meta_tpl = load_template_text("meta-data.tpl", cfg, template_dir)
+    net_tpl = load_template_text("network-config.tpl", cfg, template_dir)
 
     return {
         "user-data": user_content,

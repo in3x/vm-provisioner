@@ -50,8 +50,9 @@ chmod +x "$TARGET"
 
 # Config: link the canonical templates for global execution; site-conf & secrets live in ~/.config/
 mkdir -p "$CONFIG_DIR"
-rm -rf "$CONFIG_DIR/conf"
+rm -rf "$CONFIG_DIR/conf" "$CONFIG_DIR/cloud-init"
 ln -s "$REPO_ROOT/conf" "$CONFIG_DIR/conf"
+ln -s "$REPO_ROOT/cloud-init" "$CONFIG_DIR/cloud-init"
 mkdir -p "$CONFIG_DIR/site-conf"
 mkdir -p "$CONFIG_DIR/secrets"
 chmod 700 "$CONFIG_DIR/secrets"
@@ -59,7 +60,7 @@ echo "[+] Config directory ready at $CONFIG_DIR"
 
 echo "[+] Installed $TARGET"
 echo "[+] Library copy at $LIB_DIR/src"
-echo "[+] Config symlink $CONFIG_DIR -> $REPO_ROOT/conf"
+echo "[+] Config symlinks in $CONFIG_DIR -> $REPO_ROOT (conf, cloud-init)"
 echo "[+] Data dir $DATA_DIR"
 
 # 3. PATH handling: ~/.local/bin is normally already in PATH; if not, offer the
