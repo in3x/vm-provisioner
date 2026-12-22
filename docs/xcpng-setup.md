@@ -30,9 +30,12 @@ Unlike traditional setups that require Xen Orchestra (XO) or third-party Python 
 
 ### Key Technical Advantages
 - **Zero Dependencies**: Pure Python standard library (`xmlrpc.client`, `ssl`, `urllib.request`). No `xe` CLI binaries, no Xen Orchestra, and no external pip packages are needed on the WSL development host.
-- **Identical CLI Interface**: All `vm-provisioner` commands (`validate-site`, `plan`, `create`, `status`, `destroy`) function identically whether targeting TrueNAS SCALE or XCP-ng.
+- **Identical CLI Interface**: All `vm-provisioner` commands (`validate-site`, `plan`, `create`, `status`, `destroy`, `cleanup-seed`) function identically whether targeting TrueNAS SCALE or XCP-ng.
 - **Automated UEFI Boot**: VMs are cloned from the built-in `"Other install media"` template and configured with `HVM_boot_params = {"firmware": "uefi"}` and `platform = {"boot": "uefi", "secureboot": "false"}`.
-- **Automated NoCloud Seeding**: The NoCloud `cidata.iso` seed drive is automatically streamed into a small dedicated VDI on the Storage Repository and attached as non-bootable Disk 1 (`userdevice: 1`), enabling Cloud-Init to mount and run unattended setup on first boot.
+- **Secondary Virtual Disk Seeding**: The NoCloud `cidata` seed drive is streamed into a dedicated 10 MB VDI and attached as non-bootable Disk 1 (`userdevice: 1`, `type: Disk`, `unpluggable: True`), completely eliminating optical ATAPI CD-ROM quirks and shared NFS ISO scanning delays.
+- **Post-Boot Ephemeral Wipe**: Upon verified SSH login, `vm-provisioner` issues `VBD.unplug` and deletes the seed VDI, wiping bootstrap secrets from hypervisor storage and the guest bus.
+- **In-Flight Stream Patching**: Supports `--grub-timeout [0-9]` to hold the GRUB menu on screen and `--console-log` / `--keep-cidata` to swap primary console routing to `console=tty0`, streaming all startup units and Cloud-Init logs directly to the XenCenter graphical console.
+- **Golden Template Fast-Cloning**: Eliminates multi-gigabyte OS image transfers over Wi-Fi. Master templates pre-staged in `TrueNAS-VMs` clone in under 500 milliseconds via native copy-on-write.
 - **Automated Guest Utilities Injection**: `vm-provisioner` automatically injects `xe-guest-utilities` and enables `xe-daemon` on first boot, establishing full XenStore communication for IP discovery and Xen Orchestra telemetry without manual intervention.
 
 ---

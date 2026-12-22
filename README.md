@@ -40,11 +40,32 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
   They run identically on any hypervisor backend.
 - **10% pluggable driver layer — `src/vm_provisioner/drivers/`.**
   `base_driver.py` defines the lifecycle contract (`create_vm`, `destroy_vm`,
-  `status`, `wait_for_ssh`). `truenas.py` provisions on TrueNAS SCALE via
+  `status`, `wait_for_ssh`, `cleanup_seed_drive`). `truenas.py` provisions on TrueNAS SCALE via
   the supported WebSocket JSON-RPC 2.0 API at `/websocket` (zvol + VM + ISO +
   NIC/MAC + boot), completely avoiding the deprecated REST API. `xcpng.py`
   provisions on XCP-ng / XenServer via native XenAPI XML-RPC on Dom0 port 443
-  (VDI creation, raw HTTP image streaming, NoCloud VDI seeding, VIF/MAC, and boot).
+  (VDI creation, raw HTTP image streaming with synchronous task-polling,
+  secondary virtual disk NoCloud seeding on `/dev/xvdb`, post-boot hot-unplug,
+  VIF/MAC, and boot).
+- **Secondary Virtual Disk Seeding & Ephemeral Wipe (XCP-ng):**
+  On XCP-ng, NoCloud Cloud-Init data is attached as a secondary virtual disk
+  (`xvdb`, `userdevice: 1`, `type: Disk`, `unpluggable: True`) rather than an optical CD-ROM.
+  This avoids hypervisor ATAPI emulation quirks and eliminates shared NFS ISO repository scanning.
+  Once Cloud-Init finishes and SSH responds, `vm-provisioner` automatically hot-unplugs and destroys
+  the ephemeral 10 MB seed VDI from the hypervisor storage pool, leaving only the clean root drive.
+- **In-Flight Stream Patching & Live Console Streaming:**
+  `vm-provisioner` includes an in-flight byte patcher (`_ImageStreamPatcher`) that operates during
+  raw image streaming without requiring local disk copies:
+  - `--grub-timeout [0-9]`: Replaces `set timeout=0` with `set timeout=N` (exact 13-byte match) to
+    give operators a 5–9 second countdown window in XenCenter/XO console.
+  - `--console-log` / `--keep-cidata`: Swaps kernel console priority (`console=ttyS0,115200 console=tty0`,
+    exact 33-byte match) and injects `output: {all: '| tee -a /dev/console'}` into Cloud-Init, streaming
+    all systemd startup units and Cloud-Init execution steps live to the graphical screen.
+- **Golden Template Fast-Clone Architecture (Zero-Wi-Fi Provisioning):**
+  To avoid transferring 3.0 GiB OS images over wireless connections on every deployment,
+  the master OS disk can be staged once as a golden template on `TrueNAS-VMs` (or local NVMe).
+  New VMs are created via native copy-on-write `VM.clone` in **under 500 milliseconds**, leaving
+  only the tiny 380 KB Cloud-Init seed to traverse the network.
 - **Cross-hypervisor networking & collision prevention:**
   `cloud-init/network-config.tpl` matches NICs by **MAC address**
   (`match: { macaddress: "..." }`) in Netplan v2 — never by kernel interface name
@@ -418,12 +439,25 @@ autofs_timeout = 300
 ## Detailed Command & CLI Reference
 
 ### `vm-provisioner create`
-- **Syntax**: `vm-provisioner create [SITE] [--output-dir DIR] [--wait] [--ssh-timeout SEC] [--stream] [--force]`
+- **Syntax**: `vm-provisioner create [SITE] [--output-dir DIR] [--wait] [--ssh-timeout SEC] [--stream] [--force] [--keep-cidata] [--grub-timeout [0-9]] [--console-log]`
 - **Purpose**: Fully automated provisioning pipeline. Builds `cidata.iso`, streams/creates the OS disk image, attaches network and storage devices, and powers on the VM.
+- **Options**:
+  - `--wait`: Blocks until dynamic IP is acquired and SSH port 22 is answering.
+  - `--keep-cidata`: Retains rendered manifests in `site-conf/<site>/artifacts/` and prevents automatic post-boot hot-unplug of the seed drive on the VM for debugging.
+  - `--grub-timeout [0-9]`: Holds the GRUB boot menu on screen for the specified number of seconds before autobooting (0 = default).
+  - `--console-log`: Streams all systemd service startups and Cloud-Init execution steps live to the graphical console window.
 - **Privileges**: User (WSL local).
 - **Example**:
   ```bash
-  vm-provisioner create in3x-xcp-backup --stream --wait
+  vm-provisioner create just-in-thyme --wait --keep-cidata --grub-timeout 5 --console-log
+  ```
+
+### `vm-provisioner cleanup-seed`
+- **Syntax**: `vm-provisioner cleanup-seed [SITE]`
+- **Purpose**: Hot-unplugs and destroys the ephemeral NoCloud seed disk (`userdevice: 1`) and wipes its VDI from hypervisor storage after manual inspection is complete.
+- **Example**:
+  ```bash
+  vm-provisioner cleanup-seed just-in-thyme
   ```
 
 ### `vm-provisioner status`

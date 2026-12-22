@@ -71,6 +71,8 @@ The guest operating system is configured using Cloud-Init's `NoCloud` datasource
    - Hypervisor guest agent auto-injection (`xe-guest-utilities` on XCP-ng, `qemu-guest-agent` on TrueNAS KVM).
    - Disable password-based SSH authentication (`ssh_pwauth: false`).
    - Remote storage mounts are optional (`entries = []` by default); `nfs-common` is pre-installed so storage mounts can be configured flexibly post-provisioning once storage exports are verified inside the machine.
+   - **Live Console Streaming**: When `--console-log` or `--keep-cidata` is active, injects `output: {all: '| tee -a /dev/console'}` to stream Cloud-Init execution steps line-by-line directly to the hypervisor video console.
+   - **GRUB Timeout Configuration**: When `grub_timeout > 0`, drops `/etc/default/grub.d/99-timeout.cfg` to ensure all subsequent boots maintain the configured bootloader countdown.
 
 ### Guest Mount Aliases & Multiline Configuration
 
@@ -116,7 +118,43 @@ mounted_on = "/mnt/scratch"
 
 ---
 
-## 4. MAC Address Lifecycle & Multi-Tier Collision Detection
+## 4. Secondary Virtual Disk Seeding & Ephemeral Wipe Lifecycle
+
+To guarantee uniform behavior across operating system distributions (Debian, Ubuntu, Rocky Linux, Alpine) without fighting ATAPI CD-ROM emulation quirks:
+
+```text
+[Provisioning Phase]
+├── 1. Build cidata volume (ISO9660 / VFAT labeled 'cidata')
+├── 2. Upload to 10 MB VDI on target Storage Repository
+├── 3. Attach as userdevice: 1 (type: Disk, unpluggable: True)
+└── 4. Boot VM (Cloud-Init probes /dev/xvdb, mounts, and configures OS)
+
+[Verification & Teardown Phase]
+├── 5. wait_for_ssh() verifies port 22 is answering and cloud-init has completed
+├── 6. Is --keep-cidata enabled?
+│      ├── YES ──► Leave /dev/xvdb attached for operator debugging
+│      │           Log: Run 'vm-provisioner cleanup-seed <site>' when done
+│      └── NO   ──► Hot-unplug VBD (VBD.unplug -> VBD.destroy)
+│                   Permanently wipe seed VDI from hypervisor storage (VDI.destroy)
+└── 7. VM lives on with only its clean, auto-expanded root drive (/dev/xvda)
+```
+
+---
+
+## 5. In-Flight Stream Patching Architecture (`_ImageStreamPatcher`)
+
+To eliminate multi-gigabyte local disk copies on the developer workstation while maintaining strict byte alignment:
+
+1. **Length-Invariant Byte Replacement**:
+   Replacements are allowed **strictly when `len(old) == len(new)`**.
+   - GRUB Timeout: `b"set timeout=0"` (13 bytes) <-> `b"set timeout=N"` (13 bytes). Constrained strictly to `0 <= N <= 9`.
+   - Console Swap: `b"console=tty0 console=ttyS0,115200"` (33 bytes) <-> `b"console=ttyS0,115200 console=tty0"` (33 bytes).
+2. **Boundary-Safe Streaming Buffer**:
+   `_ImageStreamPatcher` wraps the raw file object during HTTP PUT transmission. It keeps an internal overlap buffer of `max_pattern_len - 1` bytes across chunk boundaries (`read(size)`), guaranteeing that multi-byte search tokens straddling 64 KB or 8 KB read buffers are caught and replaced without shifting stream offsets.
+
+---
+
+## 6. MAC Address Lifecycle & Multi-Tier Collision Detection
 
 To prevent IP/MAC duplicate address conflicts across hypervisors and local subnets:
 

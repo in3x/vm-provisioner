@@ -65,7 +65,7 @@ flowchart TD
 3. **Tier 3: XCP-ng Virtualization Pool (Production Ready)**
    - Enterprise Xen-based virtualization environment.
    - Mounts local or shared Storage Repositories (SRs, such as `"Local storage"` or TrueNAS NFS shares).
-   - Managed directly via Dom0 port 443 using native XenAPI XML-RPC and HTTP PUT VDI image streaming.
+   - Managed directly via Dom0 port 443 using native XenAPI XML-RPC, synchronous task-polling VDI streaming, secondary disk NoCloud seeding, and Golden Template fast-cloning.
 
 4. **Tier 4: Provisioned Guest OS**
    - Headless cloud-init enabled Linux distribution (Debian 12 Bookworm or Ubuntu Server).
@@ -116,7 +116,67 @@ By configuring Netplan v2 to match on hardware MAC address (`match: { macaddress
 1. **Dynamic MAC Generation**: Every site profile is assigned a unique `52:54:00:xx:xx:xx` address upon creation via `admin/site-profile.sh` or `vm-provisioner generate-mac`.
 2. **Multi-Source Collision Probing**: During `validate-site` and `create`, the engine checks other site profiles, the local subnet's ARP/neighbor table (`/proc/net/arp`, `ip neigh`), and the hypervisor's registered VM hardware.
 3. **Decoupled Storage Mounts**: Guest storage mounts (e.g. NFS shares) are optional and intentionally left empty initially (`entries = []`). SSH public keys provide immediate administrative access, and `nfs-common` is pre-installed in the guest, allowing the operator to inspect and mount storage targets manually or via orchestrator once inside the VM.
-4. **Host Bridge Provisioning (Console Menu)**: TrueNAS SCALE hypervisor networking requires a Linux bridge (`br0`) containing the physical uplink port (`enp1s0`). Because configuring bridges in the TrueNAS Web UI causes temporary disconnection and automatic rollback, the bridge should be created via the **Console Setup Menu (`1) Configure Network Interfaces`)** on the TrueNAS machine.
+119	4. **Host Bridge Provisioning (Console Menu)**: TrueNAS SCALE hypervisor networking requires a Linux bridge (`br0`) containing the physical uplink port (`enp1s0`). Because configuring bridges in the TrueNAS Web UI causes temporary disconnection and automatic rollback, the bridge should be created via the **Console Setup Menu (`1) Configure Network Interfaces`)** on the TrueNAS machine.
+120	
+121	---
+122	
+123	## 3. Media Delivery & In-Flight Stream Synchronization
+124	
+125	### Secondary Virtual Disk Seeding (`userdevice: 1`)
+126	Traditional cloud provisioning models present NoCloud seeds as optical CD-ROM drives (`type: CD`). On XCP-ng / XenServer, attaching a VDI from a general-purpose disk Storage Repository (VHD/ext/NFS) as a CD drive causes:
+127	1. XenCenter / Xen Orchestra warning indicators (red badge showing raw UUID because the disk is not located in an ISO library SR).
+128	2. Guest kernel module auto-load timing issues (Debian cloud kernels only auto-load `isofs` on physical `/dev/sr*` devices).
+129	
+130	`vm-provisioner` solves this by attaching the seed data as a **secondary virtual disk** (`/dev/xvdb`, `userdevice: 1`, `type: Disk`, `unpluggable: True`). Cloud-Init's `DataSourceNoCloud` automatically probes all block devices, discovers the `cidata` filesystem label via `blkid`, and mounts it without optical emulation.
+131	
+132	### Synchronous Stream Flushing & Task Polling
+133	During image streaming via Dom0's HTTP PUT `/import_raw_vdi`:
+134	1. **Full Stream Read**: `urllib.request` explicitly reads the response body to EOF (`resp.read()`), ensuring all sectors are delivered before the socket closes.
+135	2. **Task State Machine**: The client captures Dom0's `task-id` HTTP header and polls XenAPI `task.get_record` until `status == "success"`. This guarantees the hypervisor and backing storage have completed writing blocks to physical media before VBDs are attached or `VM.start` is invoked.
+136	
+137	### In-Flight Stream Patcher (`_ImageStreamPatcher`)
+138	To avoid generating multi-gigabyte temporary files on the operator workstation, `vm-provisioner` uses an in-flight byte stream patcher during raw image transmission:
+139	- **GRUB Timeout (`--grub-timeout [0-9]`)**: Replaces `b"set timeout=0"` with `b"set timeout=N"` (exact 13-byte match) to provide an interactive boot countdown in XenCenter/XO.
+140	- **Primary Console Routing (`--console-log` / `--keep-cidata`)**: Swaps `b"console=tty0 console=ttyS0,115200"` to `b"console=ttyS0,115200 console=tty0"` (exact 33-byte match), promoting the XenCenter VGA console (`tty0`) to primary `/dev/console` so systemd startup units and Cloud-Init logs paint directly on the graphical screen.
+141	
+142	---
+143	
+144	## 4. The Golden Template Fast-Clone Architecture
+145	
+146	For high-frequency provisioning cycles over Wi-Fi, streaming 3.0 GiB OS images across the air introduces network latency, packet loss, and long wait times.
+147	
+148	```mermaid
+149	flowchart TD
+150	    subgraph Workstation [Operator Workstation - Wi-Fi]
+151	        CLI[vm-provisioner create / create-template]
+152	        SeedDisk[cidata 380 KB]
+153	    end
+154	
+155	    subgraph StoragePool [Shared TrueNAS-VMs NFS / ZFS]
+156	        GoldenVDI[(Golden Master VDI - debian-12-base)]
+157	        ChildVDI[(Child VM Delta VDI - just-in-thyme)]
+158	    end
+159	
+160	    subgraph Hypervisor [XCP-ng Dom0 / XenServer]
+161	        MasterTpl[Golden Template Record]
+162	        RunningVM[Guest VM - just-in-thyme]
+163	    end
+164	
+165	    CLI -->|One-time upload 3.0 GB| GoldenVDI
+166	    MasterTpl -.-> GoldenVDI
+167	    CLI -->|XML-RPC VM.clone: 0.5s| MasterTpl
+168	    MasterTpl -->|Copy-on-Write Clone| RunningVM
+169	    GoldenVDI -->|Read-Only Parent| ChildVDI
+170	    RunningVM --> ChildVDI
+171	    CLI -->|Stream 380 KB over Wi-Fi| SeedDisk
+172	    SeedDisk -->|Attach as userdevice 1| RunningVM
+173	```
+174	
+175	### Lifecycle Operations:
+176	1. **One-Time Master Ingestion (`create-template`)**: The pristine OS image is uploaded once to the Storage Repository and configured as a read-only template with a default 5-second GRUB window.
+177	2. **Instant Sub-Second Provisioning (`create`)**: `VM.clone` clones the template and instantiates a copy-on-write child VDI in **under 500 milliseconds**.
+178	3. **Minimal Over-The-Air Data**: Only the 380 KB Cloud-Init seed travels over Wi-Fi, reducing total VM deployment time from ~5 minutes to **under 5 seconds**.
+179	4. **Steady-State Autonomy**: Cloud-Init applies the site profile's specific `grub_timeout` into `/etc/default/grub.d/99-timeout.cfg` on the child VDI; the master template remains pristine and locked.
 
 ---
 

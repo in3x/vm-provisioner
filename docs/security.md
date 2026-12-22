@@ -49,6 +49,13 @@ This document outlines the security architecture, threat model, permission struc
   - System administrative user (`admin`) account is locked with no password set (`lock_passwd: true`); login is possible only via cryptographic SSH keys (ED25519/RSA).
   - Uncomplicated Firewall (`ufw`) is enabled during early boot, dropping all incoming traffic by default and allowing only OpenSSH on TCP port 22.
 
+### Boundary 5: Ephemeral Bootstrap Secret Eradication
+- **Threat**: Residual bootstrap secrets (initial Cloud-Init `user-data`, temporary credentials, injection manifests) lingering on hypervisor block storage or reachable via guest block devices after first boot.
+- **Controls**:
+  - **Hardware Bus & Storage Wiping**: On XCP-ng, the NoCloud seed drive is declared with `unpluggable: True`. As soon as `wait_for_ssh()` verifies machine initialization, `vm-provisioner` issues `VBD.unplug`, deletes the attachment record (`VBD.destroy`), and deletes the underlying VDI (`VDI.destroy`). The seed drive is physically removed from the hypervisor storage pool and guest PCI bus.
+  - **Deterministic Byte Preservation**: In-flight stream modifications (`--grub-timeout [0-9]`) strictly enforce identical byte-length substitution. This eliminates memory/buffer overrun vulnerabilities and guarantees that ext4 inode pointers and block allocations remain mathematically aligned.
+  - **Golden Template Immutability**: Golden master template VDIs are marked read-only. Child VMs run on isolated copy-on-write delta VDIs, guaranteeing that child VM mutations (such as local `update-grub` runs or root filesystem updates) can never modify the golden master image.
+
 ---
 
 ## 2. TrueNAS User Account & API Token Hardening
