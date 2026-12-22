@@ -546,7 +546,9 @@ class TrueNASDriver(BaseDriver):
                 }
         return {"state": "absent"}
 
-    def wait_for_ssh(self, timeout_sec: int = 600, poll_sec: int = 10) -> bool:
+    def wait_for_ssh(
+        self, timeout_sec: int = 600, poll_sec: int = 10, keep_seed: bool = False
+    ) -> bool:
         import socket
 
         from ..mac_util import get_active_network_macs

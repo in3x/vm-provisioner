@@ -28,7 +28,7 @@ from vm_provisioner.cloud_init import (
     render_all,
     render_network_config,
 )
-from vm_provisioner.config import SiteConfig, load_site_config
+from vm_provisioner.config import SiteConfig, load_site_config, validate_site_config
 from vm_provisioner.drivers import get_driver
 from vm_provisioner.drivers.truenas import TrueNASDriver
 from vm_provisioner.drivers.truenas_ws import TrueNASWSClient
@@ -528,6 +528,144 @@ class TestDrivers(unittest.TestCase):
 
             d.destroy_vm()
             # If no exception raised, success
+
+    def test_xcpng_cleanup_seed_drive(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-vm", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-vm")
+        d = XCPngDriver(cfg)
+
+        with (
+            mock.patch.object(
+                d, "status", return_value={"state": "running", "id": "VM:1"}
+            ),
+            mock.patch.object(d, "_session") as sess,
+            mock.patch.object(d, "_xapi_call") as xcall,
+        ):
+            mock_proxy = mock.MagicMock()
+            sess.return_value.__enter__.return_value = (mock_proxy, "session-123")
+            unplugged = []
+            destroyed_vbds = []
+            destroyed_vdis = []
+
+            def mock_call(proxy, method, session, *args):
+                if method == "VM.get_VBDs":
+                    return ["VBD:OS", "VBD:SEED"]
+                if method == "VBD.get_record":
+                    vbd_ref = args[0]
+                    if vbd_ref == "VBD:OS":
+                        return {"userdevice": "0", "type": "Disk", "VDI": "VDI:OS"}
+                    return {
+                        "userdevice": "1",
+                        "type": "Disk",
+                        "VDI": "VDI:SEED",
+                        "other_config": {"vm_provisioner_seed": "true"},
+                    }
+                if method in ("VBD.unplug", "VBD.unplug_force"):
+                    unplugged.append(args[0])
+                    return None
+                if method == "VBD.destroy":
+                    destroyed_vbds.append(args[0])
+                    return None
+                if method == "VDI.destroy":
+                    destroyed_vdis.append(args[0])
+                    return None
+                return "OK"
+
+            xcall.side_effect = mock_call
+            ok = d.cleanup_seed_drive()
+            self.assertTrue(ok)
+            self.assertIn("VBD:SEED", unplugged)
+            self.assertIn("VBD:SEED", destroyed_vbds)
+            self.assertIn("VDI:SEED", destroyed_vdis)
+            self.assertNotIn("VBD:OS", destroyed_vbds)
+
+    def test_build_cidata_iso_keep_rendered(self):
+        from vm_provisioner.cloud_init import build_cidata_iso
+
+        cfg_dir = make_site_dir(self.tmp, "cidata-dbg", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "cidata-dbg")
+        out = self.tmp / "dbg_artifacts" / "cidata.iso"
+        build_cidata_iso(cfg, out, keep_rendered=True)
+        self.assertTrue(out.is_file())
+        self.assertTrue((out.parent / "user-data").is_file())
+        self.assertTrue((out.parent / "meta-data").is_file())
+        self.assertTrue((out.parent / "network-config").is_file())
+
+    def test_xcpng_wait_for_ssh_preserves_seed_when_keep_cidata(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-keep", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-keep")
+        d = XCPngDriver(cfg)
+        d.cfg.ip = "192.168.1.50"
+
+        with (
+            mock.patch.object(
+                d, "status", return_value={"state": "running", "id": "VM:1"}
+            ),
+            mock.patch.object(d, "cleanup_seed_drive") as mock_cleanup,
+            mock.patch("socket.create_connection", return_value=mock.MagicMock()),
+        ):
+            ok = d.wait_for_ssh(timeout_sec=5, poll_sec=1, keep_seed=True)
+            self.assertTrue(ok)
+            mock_cleanup.assert_not_called()
+
+    def test_xcpng_wait_for_task(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-task", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-task")
+        d = XCPngDriver(cfg)
+        mock_proxy = mock.MagicMock()
+
+        # Test success status
+        with mock.patch.object(d, "_xapi_call", return_value={"status": "success"}):
+            d._wait_for_task(mock_proxy, "sess", "task-1", timeout_sec=2)
+
+        # Test failure status raises DriverError
+        with (
+            mock.patch.object(
+                d,
+                "_xapi_call",
+                return_value={"status": "failure", "error_info": ["ERR"]},
+            ),
+            self.assertRaises(DriverError),
+        ):
+            d._wait_for_task(mock_proxy, "sess", "task-2", timeout_sec=2)
+
+    def test_grub_timeout_stream_replaces_correctly(self):
+        import io
+
+        sample = (
+            b"prefix "
+            + (b"x" * 30)
+            + b"set timeout=0"
+            + (b"y" * 20)
+            + b"set timeout=0 suffix"
+        )
+        stream = XCPngDriver._GrubTimeoutStream(io.BytesIO(sample), 5)
+        out = bytearray()
+        while True:
+            chunk = stream.read(8)
+            if not chunk:
+                break
+            out.extend(chunk)
+        self.assertEqual(len(out), len(sample))
+        self.assertNotIn(b"set timeout=0", bytes(out))
+        self.assertEqual(bytes(out).count(b"set timeout=5"), 2)
+
+    def test_grub_timeout_config_validation(self):
+        cfg_dir = make_site_dir(self.tmp, "grub-cfg", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "grub-cfg")
+        cfg.grub_timeout = 5
+        validate_site_config(cfg)  # valid
+
+        cfg.grub_timeout = 10
+        with self.assertRaises(ValueError):
+            validate_site_config(cfg)
+
+    def test_cloud_init_console_log_output_block(self):
+        cfg_dir = make_site_dir(self.tmp, "console-log", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "console-log")
+        cfg.console_log = True
+        files = render_all(cfg)
+        self.assertIn("output: {all: '| tee -a /dev/console'}", files["user-data"])
 
     def test_unknown_driver(self):
         cfg_dir = make_site_dir(self.tmp, "weird", driver="xcpng")

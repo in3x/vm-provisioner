@@ -40,8 +40,14 @@ class BaseDriver(abc.ABC):
         """Return {'state': 'running'|'stopped'|'absent', ...}."""
 
     @abc.abstractmethod
-    def wait_for_ssh(self, timeout_sec: int = 600, poll_sec: int = 10) -> bool:
+    def wait_for_ssh(
+        self, timeout_sec: int = 600, poll_sec: int = 10, keep_seed: bool = False
+    ) -> bool:
         """Block until the guest answers SSH; return True on success."""
+
+    def cleanup_seed_drive(self) -> bool:
+        """Hot-unplug and destroy ephemeral seed drive if supported by driver."""
+        return False
 
     def check_mac_in_use(self, mac: str) -> str | None:
         """Return identifier of existing VM using this MAC on hypervisor, or None."""

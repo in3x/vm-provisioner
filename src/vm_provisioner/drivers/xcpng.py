@@ -278,41 +278,146 @@ class XCPngDriver(BaseDriver):
             "No suitable VM template found on XCP-ng host (expected 'Other install media')."
         )
 
-    def _upload_vdi_data(self, session: str, vdi_ref: str, file_path: Path) -> None:
+    class _ImageStreamPatcher:
+        """Stream wrapper that replaces fixed-length byte patterns in-flight."""
+
+        def __init__(self, raw_file: Any, replacements: list[tuple[bytes, bytes]]):
+            self.f = raw_file
+            self.replacements = [
+                (old, new) for (old, new) in replacements if len(old) == len(new)
+            ]
+            self.max_pat = max((len(old) for old, _ in self.replacements), default=0)
+            self.buf = bytearray()
+            self.eof = False
+
+        def read(self, size: int = -1) -> bytes:
+            if size == -1:
+                data = self.f.read()
+                res = self.buf + data
+                for old, new in self.replacements:
+                    res = res.replace(old, new)
+                self.buf.clear()
+                return bytes(res)
+
+            keep = max(self.max_pat - 1, 0)
+            while len(self.buf) < size + keep and not self.eof:
+                chunk = self.f.read(max(size, 65536))
+                if not chunk:
+                    self.eof = True
+                    break
+                self.buf.extend(chunk)
+                replaced = bytes(self.buf)
+                for old, new in self.replacements:
+                    replaced = replaced.replace(old, new)
+                self.buf = bytearray(replaced)
+
+            if not self.eof and len(self.buf) > keep:
+                take = min(size, len(self.buf) - keep)
+                out = bytes(self.buf[:take])
+                del self.buf[:take]
+                return out
+            elif self.eof:
+                take = min(size, len(self.buf))
+                out = bytes(self.buf[:take])
+                del self.buf[:take]
+                return out
+            return b""
+
+        def close(self) -> None:
+            self.f.close()
+
+    # Backwards-compatible alias for unit tests
+    @staticmethod
+    def _GrubTimeoutStream(raw_file: Any, timeout_digit: int) -> _ImageStreamPatcher:
+        return XCPngDriver._ImageStreamPatcher(
+            raw_file,
+            [(b"set timeout=0", f"set timeout={timeout_digit}".encode("ascii"))],
+        )
+
+    def _upload_vdi_data(
+        self,
+        proxy: xmlrpc.client.ServerProxy,
+        session: str,
+        vdi_ref: str,
+        file_path: Path,
+        grub_timeout: int = 0,
+        console_log: bool = False,
+    ) -> None:
         """Stream raw disk image or ISO to an XCP-ng VDI via HTTP PUT /import_raw_vdi."""
         parsed = urllib.parse.urlparse(self.cfg.endpoint)
         scheme = parsed.scheme if parsed.scheme in ("http", "https") else "https"
         netloc = parsed.netloc or parsed.path.split("/")[0]
         file_size = file_path.stat().st_size
 
+        vdi_uuid = self._xapi_call(proxy, "VDI.get_uuid", session, vdi_ref)
         url = (
             f"{scheme}://{netloc}/import_raw_vdi?"
             f"session_id={urllib.parse.quote(session)}&"
-            f"vdi={urllib.parse.quote(vdi_ref)}&format=raw"
+            f"vdi={urllib.parse.quote(vdi_uuid)}&format=raw"
         )
-        log.info(
-            "Streaming %s (%d bytes) to XCP-ng VDI via HTTP PUT...",
-            file_path.name,
-            file_size,
-        )
+        replacements: list[tuple[bytes, bytes]] = []
+        if 0 < grub_timeout <= 9 and "cidata" not in file_path.name:
+            replacements.append(
+                (
+                    b"set timeout=0",
+                    f"set timeout={grub_timeout}".encode("ascii"),
+                )
+            )
+        if console_log and "cidata" not in file_path.name:
+            replacements.append(
+                (
+                    b"console=tty0 console=ttyS0,115200",
+                    b"console=ttyS0,115200 console=tty0",
+                )
+            )
+
+        if replacements:
+            log.info(
+                "Streaming %s (%d bytes) with in-flight live console patches to XCP-ng VDI %s (%s)...",
+                file_path.name,
+                file_size,
+                vdi_uuid,
+                vdi_ref,
+            )
+        else:
+            log.info(
+                "Streaming %s (%d bytes) to XCP-ng VDI %s (%s) via HTTP PUT...",
+                file_path.name,
+                file_size,
+                vdi_uuid,
+                vdi_ref,
+            )
 
         max_retries = 2
         for attempt in range(1, max_retries + 1):
             try:
-                with open(file_path, "rb") as f:
-                    req = urllib.request.Request(url, data=f, method="PUT")
+                task_id = None
+                with open(file_path, "rb") as raw_f:
+                    stream_data: Any = (
+                        self._ImageStreamPatcher(raw_f, replacements)
+                        if replacements
+                        else raw_f
+                    )
+                    req = urllib.request.Request(url, data=stream_data, method="PUT")
                     req.add_header("Content-Type", "application/octet-stream")
                     req.add_header("Content-Length", str(file_size))
                     with urllib.request.urlopen(
                         req, timeout=3600, context=self._ctx
                     ) as resp:
+                        task_id = resp.headers.get("task-id")
+                        resp.read()
                         log.info(
-                            "Uploaded %s to XCP-ng VDI %s (HTTP %s)",
+                            "Uploaded %s to XCP-ng VDI %s (%s) (HTTP %s, task: %s)",
                             file_path.name,
+                            vdi_uuid,
                             vdi_ref,
                             resp.status,
+                            task_id or "none",
                         )
-                        return
+
+                if task_id:
+                    self._wait_for_task(proxy, session, task_id)
+                return
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")[:500]
                 raise DriverError(
@@ -330,6 +435,37 @@ class XCPngDriver(BaseDriver):
                     f"Failed to stream {file_path.name} to XCP-ng VDI: {exc}\n"
                     f"Ensure XCP-ng endpoint '{self.cfg.endpoint}' is accessible."
                 ) from exc
+
+    def _wait_for_task(
+        self,
+        proxy: xmlrpc.client.ServerProxy,
+        session: str,
+        task_id: str,
+        timeout_sec: int = 600,
+    ) -> None:
+        """Block until an asynchronous XCP-ng task completes."""
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                t = self._xapi_call(proxy, "task.get_record", session, task_id)
+            except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                if "HANDLE_INVALID" in str(exc):
+                    log.debug("Task %s completed and was cleaned up", task_id)
+                    return
+                raise
+            status = t.get("status")
+            if status == "success":
+                log.debug("Task %s succeeded", task_id)
+                return
+            if status in ("failure", "cancelled"):
+                error_info = t.get("error_info", [])
+                raise DriverError(
+                    f"XCP-ng task {task_id} failed with status '{status}': {error_info}"
+                )
+            time.sleep(0.5)
+        raise DriverError(
+            f"Timed out after {timeout_sec}s waiting for XCP-ng task {task_id}"
+        )
 
     # ------------------------------------------------------------- MAC checking
     def check_mac_in_use(self, mac: str) -> str | None:
@@ -473,7 +609,17 @@ class XCPngDriver(BaseDriver):
                 cfg.vm_name,
                 vdi_ref,
             )
-            self._upload_vdi_data(session, vdi_ref, image)
+            console_log = bool(
+                getattr(cfg, "console_log", False) or getattr(cfg, "keep_cidata", False)
+            )
+            self._upload_vdi_data(
+                proxy,
+                session,
+                vdi_ref,
+                image,
+                grub_timeout=cfg.grub_timeout,
+                console_log=console_log,
+            )
 
             # Attach OS disk VBD (device 0, bootable)
             vbd_rec = {
@@ -516,22 +662,27 @@ class XCPngDriver(BaseDriver):
                 seed_size,
                 seed_vdi_ref,
             )
-            self._upload_vdi_data(session, seed_vdi_ref, cidata_iso)
+            self._upload_vdi_data(proxy, session, seed_vdi_ref, cidata_iso)
 
-            # Attach seed CD-ROM VBD (device 3, non-bootable CD-ROM)
+            # Attach seed disk VBD (device 1, non-bootable Disk, unpluggable)
             seed_vbd_rec = {
                 "VM": vm_ref,
                 "VDI": seed_vdi_ref,
-                "userdevice": "3",
+                "userdevice": "1",
                 "bootable": False,
                 "mode": "RO",
-                "type": "CD",
+                "type": "Disk",
+                "unpluggable": True,
                 "empty": False,
-                "other_config": {},
+                "other_config": {"vm_provisioner_seed": "true"},
                 "qos_algorithm_type": "",
                 "qos_algorithm_params": {},
             }
-            self._xapi_call(proxy, "VBD.create", session, seed_vbd_rec)
+            seed_vbd_ref = self._xapi_call(proxy, "VBD.create", session, seed_vbd_rec)
+            log.info(
+                "Attached NoCloud seed disk (device 1, ref: %s)",
+                seed_vbd_ref,
+            )
 
             # 7. Create virtual network interface (VIF)
             net_ref, net_rec = self._find_network(proxy, session)
@@ -605,7 +756,55 @@ class XCPngDriver(BaseDriver):
                 except (DriverError, xmlrpc.client.Error, OSError) as exc:
                     log.warning("Failed to destroy VDI %s: %s", vdi_ref, exc)
 
-    def wait_for_ssh(self, timeout_sec: int = 600, poll_sec: int = 10) -> bool:
+    def cleanup_seed_drive(self) -> bool:
+        """Hot-unplug and destroy the ephemeral NoCloud seed disk VDI once provisioned."""
+        with self._session() as (proxy, session):
+            st = self.status()
+            vm_ref = st.get("id")
+            if not vm_ref or vm_ref == "OpaqueRef:NULL":
+                return False
+            vbds: list[str] = self._xapi_call(proxy, "VM.get_VBDs", session, vm_ref)
+            cleaned = False
+            for vbd_ref in vbds:
+                vrec = self._xapi_call(proxy, "VBD.get_record", session, vbd_ref)
+                is_seed = (
+                    vrec.get("userdevice") == "1"
+                    or vrec.get("other_config", {}).get("vm_provisioner_seed") == "true"
+                )
+                if is_seed and vrec.get("type") == "Disk":
+                    vdi_ref = vrec.get("VDI")
+                    log.info(
+                        "Hot-unplugging seed disk VBD %s from VM '%s'...",
+                        vbd_ref,
+                        self.cfg.vm_name,
+                    )
+                    try:
+                        self._xapi_call(proxy, "VBD.unplug", session, vbd_ref)
+                    except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                        log.debug("VBD.unplug failed (trying unplug_force): %s", exc)
+                        try:
+                            self._xapi_call(proxy, "VBD.unplug_force", session, vbd_ref)
+                        except (DriverError, xmlrpc.client.Error, OSError) as force_exc:
+                            log.warning("VBD.unplug_force also failed: %s", force_exc)
+                    try:
+                        self._xapi_call(proxy, "VBD.destroy", session, vbd_ref)
+                    except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                        log.warning("Failed to destroy seed VBD %s: %s", vbd_ref, exc)
+
+                    if vdi_ref and vdi_ref != "OpaqueRef:NULL":
+                        try:
+                            self._xapi_call(proxy, "VDI.destroy", session, vdi_ref)
+                            log.info("Destroyed ephemeral seed VDI %s", vdi_ref)
+                        except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                            log.warning(
+                                "Failed to destroy seed VDI %s: %s", vdi_ref, exc
+                            )
+                    cleaned = True
+            return cleaned
+
+    def wait_for_ssh(
+        self, timeout_sec: int = 600, poll_sec: int = 10, keep_seed: bool = False
+    ) -> bool:
         """Block until the guest answers SSH; return True on success."""
         target_ip = self.cfg.ip
         deadline = time.monotonic() + timeout_sec
@@ -721,6 +920,20 @@ class XCPngDriver(BaseDriver):
                 try:
                     with socket.create_connection((target_ip, 22), timeout=5):
                         log.info("SSH is answering on %s:22", target_ip)
+                        if keep_seed or getattr(self.cfg, "keep_cidata", False):
+                            log.info(
+                                "Preserving seed disk on VM '%s' for debugging (--keep-cidata). "
+                                "Run 'vm-provisioner cleanup-seed %s' when finished.",
+                                self.cfg.vm_name,
+                                self.cfg.site,
+                            )
+                        else:
+                            try:
+                                self.cleanup_seed_drive()
+                            except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                                log.warning(
+                                    "Post-boot seed drive cleanup failed: %s", exc
+                                )
                         return True
                 except OSError:
                     pass

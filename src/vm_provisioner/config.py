@@ -230,6 +230,9 @@ class SiteConfig:
     admin_gid: int = 1000
     template: str = ""
     storage_encrypt: bool = False
+    keep_cidata: bool = False
+    grub_timeout: int = 0
+    console_log: bool = False
     identity: IdentityConfig = field(default_factory=IdentityConfig)
     home_storage: HomeStorageConfig = field(default_factory=HomeStorageConfig)
     packages: list[str] = field(
@@ -396,6 +399,9 @@ def load_site_config(
         disable_password_auth=bool(hard.get("disable_password_auth", True)),
         enable_firewall=bool(hard.get("enable_firewall", True)),
         default_password=default_password,
+        keep_cidata=bool(vm.get("keep_cidata", raw.get("keep_cidata", False))),
+        grub_timeout=int(vm.get("grub_timeout", raw.get("grub_timeout", 0))),
+        console_log=bool(vm.get("console_log", raw.get("console_log", False))),
         api_token=api_token,
         secrets=sec_config,
         raw=raw,
@@ -407,6 +413,11 @@ def load_site_config(
 def validate_site_config(cfg: SiteConfig) -> None:
     """Fail fast on unusable profiles; raise ValueError with a clear message."""
     problems: list[str] = []
+    if not (0 <= cfg.grub_timeout <= 9):
+        problems.append(
+            f"grub_timeout must be a single digit between 0 and 9 (got {cfg.grub_timeout})"
+        )
+
     if cfg.driver not in ("truenas", "xcpng"):
         problems.append(f"driver must be 'truenas' or 'xcpng', got '{cfg.driver}'")
     if not cfg.endpoint.startswith(("http://", "https://")):

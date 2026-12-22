@@ -14,6 +14,8 @@ package_update: {package_update}
 package_upgrade: false
 package_reboot_if_required: false
 
+{output_block}
+
 {packages_block}
 
 {write_files_block}

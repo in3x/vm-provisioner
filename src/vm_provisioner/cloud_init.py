@@ -211,9 +211,9 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         password = cfg.default_password
         chpasswd_block = (
             f"chpasswd:\n"
-            f"  list: |\n"
-            f"    root:{password}\n"
-            f"    {bg.username}:{password}\n"
+            f"  list:\n"
+            f"    - root:{password}\n"
+            f"    - {bg.username}:{password}\n"
             f"  expire: false"
         )
         password_cmds = [
@@ -256,8 +256,25 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         )
         hardening_cmds.append("  - systemctl restart ssh")
 
+    if getattr(cfg, "grub_timeout", 0) > 0:
+        hardening_cmds.append("  - mkdir -p /etc/default/grub.d")
+        hardening_cmds.append(
+            f"  - printf 'GRUB_TIMEOUT={cfg.grub_timeout}\\nGRUB_TIMEOUT_STYLE=menu\\n' > /etc/default/grub.d/99-timeout.cfg"
+        )
+        hardening_cmds.append(
+            "  - command -v update-grub >/dev/null 2>&1 && update-grub || true"
+        )
+
+    console_log = (
+        getattr(cfg, "console_log", False)
+        or getattr(cfg, "keep_cidata", False)
+        or bool(getattr(cfg, "raw", {}).get("vm", {}).get("console_log", False))
+    )
+    output_block = "output: {all: '| tee -a /dev/console'}" if console_log else ""
+
     return template.format(
         hostname=cfg.hostname,
+        output_block=output_block,
         disable_root=disable_root_val,
         package_update=package_update,
         packages_block=packages_block,
@@ -365,7 +382,10 @@ def render_all(
 
 
 def build_cidata_iso(
-    cfg: SiteConfig, output: Path, template_dir: Path = TEMPLATE_DIR
+    cfg: SiteConfig,
+    output: Path,
+    template_dir: Path = TEMPLATE_DIR,
+    keep_rendered: bool = False,
 ) -> Path:
     """Render templates and build the NoCloud cidata.iso at ``output``."""
     import uuid
@@ -375,6 +395,13 @@ def build_cidata_iso(
     fresh_instance_id = f"{cfg.instance_id}-{uuid.uuid4().hex[:6]}"
     files = render_all(cfg, template_dir, instance_id=fresh_instance_id)
     output.parent.mkdir(parents=True, exist_ok=True)
+
+    if keep_rendered or getattr(cfg, "keep_cidata", False):
+        for name, content in files.items():
+            dest = output.parent / name
+            dest.write_text(content, encoding="utf-8")
+        log.info("Saved rendered cloud-init debug manifests to %s", output.parent)
+
     tool = _find_iso_tool()
     with tempfile.TemporaryDirectory(prefix="vm-provisioner-nocloud-") as tmp:
         seed = Path(tmp)

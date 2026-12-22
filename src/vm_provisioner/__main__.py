@@ -90,8 +90,17 @@ def cmd_create(args: argparse.Namespace) -> int:
         )
         return 1
 
+    if getattr(args, "grub_timeout", None) is not None:
+        cfg.grub_timeout = args.grub_timeout
+
+    if getattr(args, "console_log", False) or getattr(args, "keep_cidata", False):
+        cfg.console_log = True
+
     out_dir = Path(args.output_dir) if args.output_dir else cfg.path / "artifacts"
-    iso = build_cidata_iso(cfg, out_dir / "cidata.iso")
+    keep_cidata = getattr(args, "keep_cidata", False) or getattr(
+        cfg, "keep_cidata", False
+    )
+    iso = build_cidata_iso(cfg, out_dir / "cidata.iso", keep_rendered=keep_cidata)
     image = fetch_image(cfg.image_url, cfg.image_sha256)
 
     # Force re-stream if explicitly requested via --stream
@@ -101,7 +110,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     result = driver.create_vm(iso, image)
     print(f"[+] VM created: {result}")
     if args.wait:
-        ok = driver.wait_for_ssh(timeout_sec=args.ssh_timeout)
+        ok = driver.wait_for_ssh(timeout_sec=args.ssh_timeout, keep_seed=keep_cidata)
         if not ok:
             print(
                 f"[-] SSH did not come up within {args.ssh_timeout}s", file=sys.stderr
@@ -146,7 +155,10 @@ def cmd_render_iso(args: argparse.Namespace) -> int:
             print(f"===== {name} =====")
             print(content)
         return 0
-    iso = build_cidata_iso(cfg, out)
+    keep_cidata = getattr(args, "keep_cidata", False) or getattr(
+        cfg, "keep_cidata", False
+    )
+    iso = build_cidata_iso(cfg, out, keep_rendered=keep_cidata)
     print(f"[+] Wrote {iso} ({iso.stat().st_size} bytes)")
     return 0
 
@@ -161,6 +173,21 @@ def cmd_rescue(args: argparse.Namespace) -> int:
         res = driver.boot_rescue(iso_name=args.iso, sr_name=args.sr)
         print(
             f"[+] VM '{cfg.vm_name}' booted into rescue mode with ISO '{args.iso}': {res}"
+        )
+    return 0
+
+
+def cmd_cleanup_seed(args: argparse.Namespace) -> int:
+    _, cfg = _load(args)
+    driver = get_driver(cfg)
+    ok = driver.cleanup_seed_drive()
+    if ok:
+        print(
+            f"[+] Successfully hot-unplugged and destroyed seed drive for '{cfg.vm_name}'"
+        )
+    else:
+        print(
+            f"[*] No removable seed drive found or already detached for '{cfg.vm_name}'"
         )
     return 0
 
@@ -424,6 +451,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip prompt to stream base OS image (assumes image is already written)",
     )
+    sp.add_argument(
+        "--keep-cidata",
+        action="store_true",
+        help="Save rendered cloud-init files in artifacts/ and retain seed drive on VM after boot",
+    )
+    sp.add_argument(
+        "--grub-timeout",
+        type=int,
+        choices=range(10),
+        metavar="[0-9]",
+        help="Seconds (0-9) to hold GRUB menu before autobooting (0 = default)",
+    )
+    sp.add_argument(
+        "--console-log",
+        action="store_true",
+        help="Mirror full Cloud-Init output and systemd boot messages to graphical console",
+    )
     sp.set_defaults(func=cmd_create)
 
     sp = sub.add_parser(
@@ -454,6 +498,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print rendered files instead of building ISO",
     )
+    sp.add_argument(
+        "--keep-cidata",
+        action="store_true",
+        help="Save rendered cloud-init files in artifacts/ alongside cidata.iso",
+    )
     sp.set_defaults(func=cmd_render_iso)
 
     sp = sub.add_parser("validate-site", help="Validate site-conf/<SITE> only")
@@ -481,6 +530,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Eject rescue ISO, restore OS disk bootability, and reboot back to OS",
     )
     sp.set_defaults(func=cmd_rescue)
+
+    sp = sub.add_parser(
+        "cleanup-seed",
+        help="Hot-unplug and destroy ephemeral seed drive after VM provisioning",
+    )
+    add_site(sp)
+    sp.set_defaults(func=cmd_cleanup_seed)
 
     sp = sub.add_parser(
         "generate-mac",
