@@ -4,92 +4,77 @@ This guide details how to configure and provision virtual machines on an **XCP-n
 
 ---
 
-## 1. Architecture & Protocol Overview
+## 1. Prerequisites & Components Needed to Start
 
-Unlike traditional setups that require Xen Orchestra (XO) or third-party Python SDKs (`XenAPI.py`), `vm-provisioner` communicates directly with XCP-ng Dom0 using the **native XenAPI XML-RPC protocol** via the Python 3.9+ standard library (`xmlrpc.client`).
+Before creating virtual machines, verify network accessibility, choose your storage repository, and prepare your workstation tools.
 
-```
-+-------------------------------------------------------------+
-| Operator Workstation (WSL)                                  |
-|   ~/.local/bin/vm-provisioner (dist/vm-provisioner.pyz)     |
-+-------------------------------------------------------------+
-          |                                  |
-          | XenAPI XML-RPC                   | HTTPS PUT
-          | (session.login, VM.clone,        | (/import_raw_vdi)
-          |  VDI.create, VIF.create, etc.)   | Raw disk & ISO stream
-          v                                  v
-+-------------------------------------------------------------+
-| XCP-ng Dom0 Master (e.g. thyme @ 192.168.21.99:443)         |
-|   - Storage Repository: "Local storage" (or NFS SR)        |
-|   - Virtual Network: Pool-wide network (xenbr0)             |
-|   - Bootloader: UEFI firmware (OVMF)                        |
-|   - Disk 0: Bootable OS Disk (raw cloud image)              |
-|   - Disk 1: NoCloud cidata.iso seed drive                   |
-+-------------------------------------------------------------+
+### A. Workstation Tools (WSL)
+On your local WSL environment, ensure `xorriso` (for NoCloud seed packing) and `python3` (3.9+) are installed:
+```bash
+sudo apt-get update && sudo apt-get install -y xorriso python3
 ```
 
-### Key Technical Advantages
-- **Zero Dependencies**: Pure Python standard library (`xmlrpc.client`, `ssl`, `urllib.request`). No `xe` CLI binaries, no Xen Orchestra, and no external pip packages are needed on the WSL development host.
-- **Identical CLI Interface**: All `vm-provisioner` commands (`validate-site`, `plan`, `create`, `status`, `destroy`, `cleanup-seed`) function identically whether targeting TrueNAS SCALE or XCP-ng.
-- **Automated UEFI Boot**: VMs are cloned from the built-in `"Other install media"` template and configured with `HVM_boot_params = {"firmware": "uefi"}` and `platform = {"boot": "uefi", "secureboot": "false"}`.
-- **Secondary Virtual Disk Seeding**: The NoCloud `cidata` seed drive is streamed into a dedicated 10 MB VDI and attached as non-bootable Disk 1 (`userdevice: 1`, `type: Disk`, `unpluggable: True`), completely eliminating optical ATAPI CD-ROM quirks and shared NFS ISO scanning delays.
-- **Post-Boot Ephemeral Wipe**: Upon verified SSH login, `vm-provisioner` issues `VBD.unplug` and deletes the seed VDI, wiping bootstrap secrets from hypervisor storage and the guest bus.
-- **In-Flight Stream Patching**: Supports `--grub-timeout [0-9]` to hold the GRUB menu on screen and `--console-log` / `--keep-cidata` to swap primary console routing to `console=tty0`, streaming all startup units and Cloud-Init logs directly to the XenCenter graphical console.
-- **Golden Template Fast-Cloning**: Eliminates multi-gigabyte OS image transfers over Wi-Fi. Master templates pre-staged in `TrueNAS-VMs` clone in under 500 milliseconds via native copy-on-write.
-- **Automated Guest Utilities Injection**: `vm-provisioner` automatically injects `xe-guest-utilities` and enables `xe-daemon` on first boot, establishing full XenStore communication for IP discovery and Xen Orchestra telemetry without manual intervention.
+### B. Hypervisor Storage Repository (SR) Selection
+Decide where your VM disks (VDIs) will live on XCP-ng:
+* **Option 1: Local Storage (`"Local storage"`)**: Built-in default local NVMe/SSD storage on Dom0. Best for standalone hosts and maximum local I/O speed.
+* **Option 2: Shared NFS Storage Repository (e.g. `"TrueNAS-VMs"`)**: Mounted across the XCP-ng pool from TrueNAS (e.g. `<nfs-storage-host>:/mnt/<pool>/vms`). Best for pool-wide mobility and shared backups.
 
----
+Ensure your chosen SR has at least 64 GiB free. `vm-provisioner` automatically creates sparse VHD containers on the target SR.
 
-## 2. Hypervisor Prerequisites
-
-On the XCP-ng host (e.g. `thyme` at `192.168.21.99`):
-
-1. **Dom0 Network Accessibility**: Ensure port 443 (HTTPS) is accessible from your WSL workstation:
+### C. Dom0 Network Accessibility & Authentication
+1. Confirm Dom0 HTTPS (port 443) is reachable from WSL:
    ```bash
-   curl -k -I https://192.168.21.99/
+   curl -k -I https://<working-vm-host>/
    ```
-2. **Storage Repository (SR)**: Confirm your target Storage Repository exists and has sufficient free space:
-   - Built-in default is usually `"Local storage"`.
-   - NFS or shared block SRs can also be targeted by setting `sr_name` in `vm-provisioner.conf`.
-3. **Network**: Ensure the primary pool network is configured (typically `"Pool-wide network associated with eth0"` on bridge `xenbr0`).
-4. **Templates**: Verify that the standard `"Other install media"` template exists (present on all default XCP-ng installations).
+2. `vm-provisioner` communicates directly with XCP-ng Dom0 using the native XenAPI XML-RPC protocol (`/` on port 443). No Xen Orchestra (XO) or third-party SDKs are required.
+3. Obtain your Dom0 administrative credentials (`root` and password).
+
+### D. Host Network Plumbing
+Confirm that your primary virtual network is configured on XCP-ng:
+* Default network label is typically `"Pool-wide network associated with eth0"` (or `"Pool-wide network 0"` on bridge `xenbr0`).
+* `vm-provisioner` automatically discovers active pool networks, or you can specify a network name in `nic_attach`.
 
 ---
 
-## 3. Site Profile Configuration
+## 2. Minimal Site Profile Configuration
 
-Create a dedicated site profile using [`admin/site-profile.sh`](../admin/site-profile.sh):
+`vm-provisioner` enforces the `xdg-site-conf-pattern`. The repository remains 100% stateless code, while concrete machine profiles and credentials live entirely outside the repository under `~/.config/vm-provisioner/`.
 
+### A. Initialize the Site Profile
+Run the profile initialization script from the repository root:
 ```bash
 admin/site-profile.sh just-in-thyme
 ```
+This initializes:
+* `~/.config/vm-provisioner/site-conf/just-in-thyme/vm-provisioner.conf` (machine configuration)
+* `~/.config/vm-provisioner/secrets/just-in-thyme.toml` (external credentials, chmod 0600)
 
-This creates `site-conf/just-in-thyme/vm-provisioner.conf` and `site-conf/just-in-thyme/api-token`.
-
-### 3.1 Credentials (`api-token`)
-Place your XCP-ng Dom0 credentials into `site-conf/just-in-thyme/api-token` with permissions restricted to `0600`:
-
+### B. Add Your Credentials
+Open the external secrets file using `vm-provisioner edit` (or `admin/site-profile.sh --secrets`):
 ```bash
-# Format: root:password (or plain password if user is root)
-echo "root:YourSecretPassword" > site-conf/just-in-thyme/api-token
-chmod 600 site-conf/just-in-thyme/api-token
+vm-provisioner edit just-in-thyme --secrets
 ```
+Enter your XCP-ng Dom0 credentials (enforcing permissions `0600`):
+```toml
+# ~/.config/vm-provisioner/secrets/just-in-thyme.toml
+hypervisor_token = "root:YourSecretPassword"
+```
+*(Tip: Run `vm-provisioner show-path just-in-thyme` at any time to view the exact filesystem paths).*
 
-### 3.2 Configuration File (`vm-provisioner.conf`)
-Edit `site-conf/just-in-thyme/vm-provisioner.conf`:
+### C. Minimal `vm-provisioner.conf`
+Edit the profile with `vm-provisioner edit just-in-thyme` (opens `~/.config/vm-provisioner/site-conf/just-in-thyme/vm-provisioner.conf` in `$EDITOR`). A minimal, working configuration requires only these core fields:
 
 ```toml
 driver = "xcpng"
 
 [hypervisor]
-endpoint = "https://192.168.21.99"
-verify_ssl = false                  # Set false for self-signed XCP-ng certificates
+endpoint = "https://<working-vm-host>"  # XCP-ng Dom0 IP or hostname
+verify_ssl = false                  # Set false for self-signed certificates
 timeout_sec = 30
 
 [storage]
-# Storage Repository name on XCP-ng Dom0.
-# Defaults to "Local storage" if left blank.
-sr_name = "Local storage"
+# Storage Repository label on XCP-ng Dom0 (e.g. "Local storage" or "TrueNAS-VMs")
+sr_name = "TrueNAS-VMs"
 
 [image]
 url = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.raw"
@@ -100,11 +85,10 @@ name = "just-in-thyme"
 vcpus = 2
 memory_mb = 4096
 disk_gb = 64
-mac_address = "52:54:00:21:99:01"   # Unique MAC generated by site-profile.sh
+mac_address = "52:54:00:17:e3:1a"   # Unique MAC generated by site-profile.sh
 
 [network]
-mode = "dhcp"
-ip = "192.168.21.30"                # Expected DHCP reservation IP (probed during create --wait)
+mode = "dhcp"                       # Use router DHCP (or "static" if needed)
 nic_attach = ""                     # Empty auto-detects primary pool network; or specify "xenbr0"
 
 [ssh]
@@ -112,72 +96,119 @@ authorized_keys = [
   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... operator@workstation"
 ]
 
-[packages]
-# NFS Client Node Preset
-include = ["python3", "openssh-server", "ufw", "nfs-common", "nfswatch", "sysstat", "fio"]
-
-[mounts]
-# Optional guest mounts (using fstab aliases or [[mounts.entries]])
-entries = []
-
 [hardening]
-default_password = ""               # Locks console/password authentication
-disable_password_auth = true        # Enforces SSH key-only access
+disable_password_auth = true
 enable_firewall = true
 ```
 
+> **Detailed Options Reference**: For advanced features like break-glass user identities, NFS guest mounts, Diceware ceremonies, and local user mappings, consult [`docs/design.md`](design.md) and the fully commented template at [`conf/vm-provisioner.conf`](../conf/vm-provisioner.conf).
+
 ---
 
-## 4. Provisioning & Lifecycle Operations
+## 3. Step-by-Step Walkthrough
 
-Run the standard `vm-provisioner` pipeline:
+Follow these steps to validate your setup and prepare for provisioning (assuming Section 1 prerequisites have been verified):
 
-### Step 1: Pre-flight Site Validation
-Verify configuration syntax, required fields, and credential presence:
+### Step 1: Validate Site Profile
+Verify syntax, API reachability, and MAC collision safety without touching hypervisor state:
 ```bash
 vm-provisioner validate-site just-in-thyme
 ```
 
-### Step 2: Dry-Run Plan
-Inspect the hypervisor status, template, storage repository, and network parameters without applying changes:
+### Step 2: Inspect Cloud-Init Manifests (Dry Run)
+Check the rendered `user-data`, `meta-data`, and `network-config` without building an ISO:
 ```bash
-vm-provisioner plan just-in-thyme
+vm-provisioner render-iso just-in-thyme --render-only
 ```
 
-### Step 3: Provision and Wait for SSH
-Downloads and cryptographically verifies the base image, builds `cidata.iso`, creates VDIs, uploads images, attaches VBDs and VIFs, boots the VM, and waits for SSH to answer:
+---
+
+## 4. The Full VM Development Lifecycle
+
+Follow this step-by-step cycle to provision, verify, inspect, and iterate on your XCP-ng VM:
+
+```text
+[1. Validate] ──► [2. Create & Boot] ──► [3. Verify & Access] ──► [4. Ephemeral Destroy]
+                          │                                                 │
+                          ├─ Optional: --keep-cidata                        │ (Clean Slate)
+                          ├─ Optional: --grub-timeout 5                     ▼
+                          └─ Optional: --console-log                [5. Full Scrub]
+```
+
+### Step 1: Provision and Boot
+Run the single-command automated pipeline:
 ```bash
 vm-provisioner create just-in-thyme --wait
 ```
 
-### Step 4: Status Inspection
-Check the live state of the VM:
+#### Recommended Flags for Interactive Debugging:
 ```bash
+vm-provisioner create just-in-thyme --wait --keep-cidata --grub-timeout 5 --console-log
+```
+* **`--wait`**: Blocks execution, sweeps the subnet for the dynamically assigned DHCP IP, and verifies SSH port 22 is answering.
+* **`--keep-cidata`**: Retains rendered manifests in `site-conf/<site>/artifacts/` and prevents automatic post-boot hot-unplug of the seed drive for inspection.
+* **`--grub-timeout 5`**: Holds the GRUB boot menu on screen for 5 seconds on first boot, giving time for the XenCenter console to connect.
+* **`--console-log`**: Swaps primary console routing to `console=tty0` and injects `output: {all: '| tee -a /dev/console'}` into Cloud-Init, streaming all service startups and setup steps live to the XenCenter graphical screen.
+
+### Step 2: Verify Access & Hypervisor State
+Once the creation pipeline reports success:
+```bash
+# Connect to the newly provisioned guest via SSH (keys pre-installed)
+ssh admin@<assigned-ip>
+
+# Check live hypervisor execution state
 vm-provisioner status just-in-thyme
 ```
 
-### Step 5: Booting Off a Rescue ISO (Offline Disk Examination)
-Attach a bootable rescue ISO (e.g. from an existing ISO Storage Repository like `"TrueNAS-ISOs"`), prioritize the CD drive, and keep the OS root disk attached as a secondary non-booting drive (`/dev/xvda`):
+### Step 3: Manual Seed Cleanup (When `--keep-cidata` Was Used)
+If you provisioned with `--keep-cidata`, the 10 MB seed disk remains attached at `/dev/xvdb`. When finished inspecting:
 ```bash
-vm-provisioner rescue just-in-thyme --iso erasestation_26.12_1.iso
+vm-provisioner cleanup-seed just-in-thyme
 ```
+This hot-unplugs `/dev/xvdb` and deletes the ephemeral VDI from the Storage Repository.
 
-From the VM console in Xen Orchestra or XenCenter, mount the root partition to inspect filesystem layout, cloud-init logs, and canonical UID/GID allocations:
-```bash
-mkdir -p /mnt/sysroot
-mount -o ro /dev/xvda1 /mnt/sysroot
-cat /mnt/sysroot/etc/passwd | grep -E "admin|sysbreak"
-ls -la /mnt/sysroot/usr/local/home/
-```
-
-### Step 6: Reverting from Rescue Mode
-Eject the rescue ISO, restore the primary OS disk as bootable, and restart the VM back into normal OS operation:
-```bash
-vm-provisioner rescue just-in-thyme --revert
-```
-
-### Step 7: Clean Teardown
-Stops the VM, removes the VM definition, and deletes the associated root disk and seed VDIs from the Storage Repository:
+### Step 4: Ephemeral Development / Destroy Cycle
+When modifying configuration or iterating during development, tear down the VM:
 ```bash
 vm-provisioner destroy just-in-thyme
 ```
+* On XCP-ng, `destroy` cleanly stops the VM, removes the VM record, and deletes all associated root and seed disk VDIs from the Storage Repository.
+
+### Step 5: Booting Off a Rescue ISO (Offline Disk Examination)
+To inspect the provisioned root filesystem offline without booting the regular OS:
+1. Attach a rescue ISO (e.g. from an existing ISO SR like `"TrueNAS-ISOs"`) and boot into rescue mode:
+   ```bash
+   vm-provisioner rescue just-in-thyme --iso erasestation_26.12_1.iso
+   ```
+2. Open the VM console in XenCenter or Xen Orchestra. The original OS disk is attached as `/dev/xvda`:
+   ```bash
+   mkdir -p /mnt/sysroot
+   mount -o ro /dev/xvda1 /mnt/sysroot
+   cat /mnt/sysroot/etc/passwd | grep admin
+   ```
+3. Revert back to normal OS boot when inspection is finished:
+   ```bash
+   vm-provisioner rescue just-in-thyme --revert
+   ```
+
+---
+
+## 5. Transitioning to the Production Path
+
+Once the VM configuration is stable, transition from rapid development into production governance following the **2/3-Layer Deployment Model**:
+
+1. **Layer 1: Host Machine (`vm-provisioner`)**
+   The VM is provisioned on XCP-ng with hardware resources configured and reachable over SSH.
+2. **Layer 2: Application Payload (`admin/deploy.sh`)**
+   Deploy your application software into `/opt/<app>/` over SSH using automated deployment scripts.
+3. **Layer 3: Fleet Maintenance (`updates-notify`) (Production Only)**
+   Install `updates-notify` on production nodes:
+   * Automates background CVE security updates via `unattended-upgrades`.
+   * Sends mobile notifications with one-tap upgrade buttons via `ntfy`.
+   * Coordinates conditional reboots when kernel updates require them.
+   * *Note*: Omitted during rapid development cycles and on air-gapped systems.
+
+### Fast-Cloning via Golden Templates (Zero Wi-Fi Transfer)
+In production or frequent development cycles, avoid streaming 3.0 GiB OS images over Wi-Fi:
+* Pre-stage a golden template master VDI on `TrueNAS-VMs`.
+* Instantiating new VMs via native copy-on-write `VM.clone` finishes in **under 500 milliseconds**, eliminating multi-gigabyte transfers over wireless networks.

@@ -9,27 +9,28 @@ Configuration is managed in two explicit stages, completely decoupling generic u
 ```text
 ┌────────────────────────┐
 │  conf/                 │ Canonical upstream templates & defaults
-│  vm-provisioner.conf   │ (Committed to VCS; zero secrets)
+│  ├── vm-provisioner.conf│ (Committed to VCS; zero secrets)
+│  └── secrets.toml      │
 └───────────┬────────────┘
             │
             │ Stage 1: admin/site-profile.sh <site>
             ▼
 ┌────────────────────────┐
-│  site-conf/<site>/     │ Concrete site profiles (Ignored by VCS)
-│  ├── vm-provisioner.conf│ Non-secret production settings (IPs, MAC, disk size)
-│  └── api-token         │ TrueNAS API token (Permissions 0600)
+│ ~/.config/vm-prov/     │ User State (Outside repository, XDG directory)
+│ ├── site-conf/<site>/  │ Non-secret production settings (IPs, MAC, disk size)
+│ └── secrets/<site>.toml│ Real credentials (Permissions strictly 0600)
 └───────────┬────────────┘
             │
             │ Stage 2: vm-provisioner create <site>
             ▼
 ┌────────────────────────┐
-│  Target Hypervisor     │ Running VM instance + provisioned ZFS storage
-│  (TrueNAS SCALE)       │
+│  Target Hypervisor     │ Running VM instance + provisioned storage
+│  (TrueNAS / XCP-ng)    │
 └────────────────────────┘
 ```
 
 ### Stage 1 Mechanics
-- **First Run (Initialization)**: `admin/site-profile.sh <site>` copies `conf/vm-provisioner.conf` into `site-conf/<site>/vm-provisioner.conf` and creates an empty `site-conf/<site>/api-token` placeholder with permissions `0600`.
+- **First Run (Initialization)**: `admin/site-profile.sh <site>` initializes `~/.config/vm-provisioner/site-conf/<site>/vm-provisioner.conf` and creates an empty external secrets file `~/.config/vm-provisioner/secrets/<site>.toml` with permissions strictly enforced at `0600`.
 - **Subsequent Runs (Upstream Merge)**: When upstream adds new configuration sections (e.g. `[mounts]` or `[hardening]`), `admin/site-profile.sh` performs a key-wise deep merge. It appends newly introduced keys with their default values into the site profile while strictly preserving all existing site-customized values.
 
 ---
@@ -91,21 +92,21 @@ Entries can be configured using either syntax:
 ```toml
 [mounts]
 entries = [
-  { filesystem = "192.168.21.12:/mnt/tank/backups", mounted_on = "/var/backups/borg-repo", fs_type = "nfs", options = "defaults,_netdev" },
-  { filesystem = "192.168.21.12:/mnt/tank/scratch", mounted_on = "/mnt/scratch" },
+  { filesystem = "<nfs-storage-host>:/mnt/tank/backups", mounted_on = "/var/backups/borg-repo", fs_type = "nfs", options = "defaults,_netdev" },
+  { filesystem = "<nfs-storage-host>:/mnt/tank/scratch", mounted_on = "/mnt/scratch" },
 ]
 ```
 
 **Format B — TOML Array of Tables (recommended for one field per line):**
 ```toml
 [[mounts.entries]]
-filesystem = "192.168.21.12:/mnt/tank/backups"
+filesystem = "<nfs-storage-host>:/mnt/tank/backups"
 mounted_on = "/var/backups/borg-repo"
 fs_type    = "nfs"
 options    = "defaults,_netdev"
 
 [[mounts.entries]]
-filesystem = "192.168.21.12:/mnt/tank/scratch"
+filesystem = "<nfs-storage-host>:/mnt/tank/scratch"
 mounted_on = "/mnt/scratch"
 ```
 2. **`meta-data`**:

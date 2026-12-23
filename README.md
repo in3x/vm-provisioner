@@ -122,219 +122,75 @@ When installed via [`scripts/install.sh`](#scriptsinstallsh), the zipapp is plac
 
 ---
 
-## TrueNAS SCALE System Setup
+## Hypervisor Setup Guides
 
-Follow these steps on your TrueNAS SCALE server before provisioning your first VM:
+Dedicated, step-by-step guides for preparing your hypervisors:
 
-### 1. Storage Pool & Dataset Preparation
-Ensure the storage pool and parent dataset exist for VM disks and ISOs:
-```bash
-# From TrueNAS web UI: Datasets -> Add Dataset
-# Dataset Name: vms (under your primary pool, e.g. tank/vms)
-# Dataset Type: Generic (filesystem)
-```
-When `vm-provisioner create` runs, it automatically creates the zvol `/dev/zvol/<pool>/<dataset>/<vm-name>` and uploads `cidata.iso` into `/mnt/<pool>/<dataset>/`.
-
-### 2. User Accounts & API Keys: "Do I need a dedicated user account?"
-
-> **Short Answer**: You can use an API key from the built-in `admin` account for testing, but in production, **create a dedicated service account** (e.g. `vm-provisioner`).
->
-> **Is this the same user account as what is needed for the SR on XCP-ng?**
-> **NO.** They operate in completely separate layers and security boundaries:
-
-| Account / Credential | System Plane | Protocol | Role & Purpose |
-| :--- | :--- | :--- | :--- |
-| **`vm-provisioner` (TrueNAS)** | TrueNAS Management Plane | HTTPS REST API (`Bearer <token>`) | Creates datasets, zvols, VM hardware definitions, and starts/stops VMs. |
-| **XCP-ng Storage Repository (SR)** | TrueNAS Storage Data Plane | NFSv3/NFSv4 or iSCSI | Stores VM disks for XCP-ng hypervisors. Uses **host IP allowlists** (NFS) or **CHAP secrets** (iSCSI). No TrueNAS user account is used by NFS clients. |
-| **XCP-ng Pool Master (Future)** | XCP-ng Control Plane | XenAPI / `xe` over SSH | Communicates with the XCP-ng pool coordinator using XCP-ng PAM/root credentials. |
-| **Guest OS User (`admin`)** | Guest Operating System | SSH (Port 22) | Injected into the guest by Cloud-Init with SSH public keys; runs inside the VM only. |
-
-### 3. Step-by-Step TrueNAS Service Account Setup
-1. Log in to the TrueNAS SCALE Web UI.
-2. Navigate to **Credentials → Local Users → Add**:
-   - **Full Name**: `VM Provisioner Service`
-   - **Username**: `vm-provisioner`
-   - **Shell**: `nologin` (or `bash` if you wish to stream disk images over SSH under this user)
-   - **Auxiliary Groups**: `builtin_administrators` (or assign custom RBAC privileges in TrueNAS 24.04+)
-3. In TrueNAS SCALE 24.04+ (Dragonfish / Electric Eel):
-   - Under **Privileges / Roles**, grant:
-     - `Virtual Machine Management (Read/Write)`
-     - `Dataset Management (Read/Write)`
-4. Navigate to **Credentials → API Keys → Add**:
-   - **Name**: `vm-provisioner-key`
-   - **User**: `vm-provisioner`
-   - Click **Save** and copy the generated token immediately.
-
-### 4. Linux Bridge (`br0`) Setup via Console (Critical for VM Networking)
-
-To allow VMs to access the LAN, reach the internet, and communicate with TrueNAS directly (e.g. for NFS mounts), a Linux Bridge (`br0`) must be configured on TrueNAS.
-
-> **Operational Warning**: Setting up the bridge through the TrueNAS Web UI often fails or rolls back because modifying the physical interface you are connected through triggers an HTTP session disconnect during TrueNAS's 60-second test window.
->
-> **The Reliable Method: Configure from the TrueNAS Console Setup Menu**:
->
-> 1. Connect to the TrueNAS **Physical Console**, IPMI, or local console screen.
-> 2. From the TrueNAS Console Setup Menu, select:
->    ```text
->    1) Configure Network Interfaces
->    ```
-> 3. Edit your physical interface (e.g. `enp1s0`):
->    - Remove all IP addresses / uncheck DHCP so it has no IP configuration.
-> 4. Select **Add Interface**:
->    - **Type**: `Bridge`
->    - **Name**: `br0`
->    - **Bridge Members**: Select your physical interface (`enp1s0`)
->    - **IP Configuration**: Configure DHCP or set static IP (e.g. `192.168.21.12/24` with default gateway `192.168.21.1`)
-> 5. Commit and save the network settings.
-> 
-> Because this is executed from the console, the bridge starts and sticks permanently without rolling back. `vm-provisioner` automatically detects `br0` and binds virtual NICs to it.
+* **[TrueNAS SCALE Setup Guide](docs/truenas-setup.md)**: ZFS storage pool and dataset preparation, dedicated service account creation, and the reliable physical console Linux Bridge (`br0`) setup.
+* **[XCP-ng / XenServer Setup Guide](docs/xcpng-setup.md)**: Native XenAPI Dom0 communication, Storage Repository (SR) selection, secondary virtual disk seeding, and Golden Template fast-cloning.
 
 ---
 
-## Quickstart: Provision a TrueNAS VM
+## The 2/3-Layer Deployment Model
 
-Step-by-step walkthrough from initial profile creation to a running, hardened VM:
+Deployments follow a clean separation between **Development Velocity** and **Production Governance**:
 
-```bash
-# 1. Initialize a new site profile from canonical templates
-admin/site-profile.sh truenas-backup-vm
-
-# 2. Store the TrueNAS API token (enforces chmod 0600)
-printf '%s\n' 'YOUR_TRUENAS_API_TOKEN_HERE' > site-conf/truenas-backup-vm/api-token
-chmod 600 site-conf/truenas-backup-vm/api-token
-
-# 3. Configure site settings
-$EDITOR site-conf/truenas-backup-vm/vm-provisioner.conf
+```text
+               ┌──────────────────────────────┐
+               │    Layer 1: Host Machine     │
+               │      (vm-provisioner)        │
+               └──────────────┬───────────────┘
+                              │
+               ┌──────────────▼───────────────┐
+               │    Layer 2: Application      │  ◄── Core Dev / Debug Loop
+               │ (e.g. xcp-ng-borg-backup)    │      (Fast, lean, ephemeral)
+               └──────────────┬───────────────┘
+                              │
+             =================▼=================
+                  PRODUCTION TRANSITION ONLY
+             =================┬=================
+                              │
+               ┌──────────────▼───────────────┐
+               │  Optional Fleet Maintenance  │  ◄── Production Path
+               │       (updates-notify)       │      (Security patches, ntfy, reboots)
+               └──────────────────────────────┘
 ```
 
-### Example `site-conf/truenas-backup-vm/vm-provisioner.conf`:
-```toml
-driver = "truenas"
+1. **Layer 1: Host Machine (`vm-provisioner`)**: Allocates thin ZFS storage / VHD disks, streams the base OS, attaches Cloud-Init seed media, configures virtual hardware, boots the VM, and verifies SSH port 22 access.
+2. **Layer 2: Application Payload (`admin/deploy.sh`)**: Deploys application binaries into `/opt/<app>/` over SSH, configures systemd units, and mounts storage repositories.
+3. **Layer 3: Fleet Maintenance (`updates-notify`) (Production Only)**: Manages automated CVE patches via `unattended-upgrades`, dispatches mobile notifications via `ntfy`, and coordinates maintenance reboots. Omitted during rapid development cycles.
 
-[hypervisor]
-endpoint = "https://truenas.example.lan"
-verify_ssl = true
-timeout_sec = 30
+---
 
-[storage]
-pool = "tank"
-dataset = "vms"
+## Unified Quickstart
 
-[image]
-# Use 'generic' (NOT 'genericcloud') on on-premise KVM / TrueNAS SCALE so the kernel
-# includes AHCI/SATA CD-ROM drivers to read the NoCloud cidata.iso seed drive.
-url = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.raw"
-sha256 = "32bc19d928787d384a96851985457f9cb7670bdeef0a5ea59b233191e300ef0bb42ba0cc61abca0b5f79c81c8658639d79f836a6f863a68950de84ba37997ac1"
+Once hypervisor prerequisites are met ([TrueNAS](docs/truenas-setup.md) or [XCP-ng](docs/xcpng-setup.md)):
 
-[vm]
-name = "truenas-backup-vm"
-vcpus = 2
-memory_mb = 4096
-disk_gb = 64
-mac_address = "52:54:00:a1:b2:c3"       # Auto-generated by admin/site-profile.sh
-
-[network]
-# Recommended: "dhcp" with a static DHCP lease configured on your router
-# bound to the mac_address above. Set mode = "static" only if manual IP is required.
-mode = "dhcp"
-ip = "192.168.1.50"                      # Expected IP from static lease (used for --wait SSH check)
-cidr = ""                                # Blank for DHCP; set (e.g. "24") only when mode = "static"
-# Gateway and DNS default to blank ("" and []).
-# - With DHCP: Router provides gateway and DNS automatically.
-# - With static mode: Blank is valid ONLY if communicating on the local L2 subnet.
-# - Cross-subnet requirement: If reaching a different subnet or the internet, set gateway.
-gateway = ""
-dns = []
-
-[ssh]
-# Primary access method: your public keys injected into the guest
-authorized_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... operator@workstation"]
-
-[mounts]
-# Optional: mounts can be configured as a multiline array or [[mounts.entries]]
-# using traditional fstab aliases (filesystem, mounted_on, fs_type, opts).
-# entries = [
-#   { filesystem = "192.168.1.12:/mnt/tank/backups", mounted_on = "/var/backups" },
-# ]
-entries = []
-
-[hardening]
-disable_password_auth = true
-enable_firewall = true
-```
-
-### 4. Validate & Stream the Base OS Image
 ```bash
-# 1. Verify profile syntax, endpoint, and MAC uniqueness
-vm-provisioner validate-site truenas-backup-vm
+# 1. Initialize site profile from canonical templates
+admin/site-profile.sh app-node-01
 
-# 2. Inspect rendered Cloud-Init seed files (dry run, optional)
-vm-provisioner render-iso truenas-backup-vm --render-only
+# 2. Add hypervisor credentials to external secrets (~/.config/vm-provisioner/secrets/)
+# TrueNAS: API Key | XCP-ng: root:password
+vm-provisioner edit app-node-01 --secrets
 
-# 3. Stream the base OS image to the TrueNAS zvol over SSH
-# (This ensures the ZFS zvol is created on TrueNAS before writing the image)
-vm-provisioner stream-image truenas-backup-vm
-```
-*Tip: You can also run the manual SSH command displayed by the tool if you prefer:*
-```bash
-ssh root@<truenas-host> 'dd of=/dev/zvol/<pool>/<dataset>/<vm> bs=4M status=progress conv=fsync' < ~/.cache/vm-provisioner/images/debian-12-generic-amd64.raw
-```
+# 3. Configure site settings (endpoint, storage, network)
+vm-provisioner edit app-node-01
 
-### 5. Provision and Boot the VM
-```bash
-# Create the VM, attach disk (bootindex=1) + NoCloud ISO (bootindex=2) + NIC, boot and wait for SSH
-vm-provisioner create truenas-backup-vm --wait
-```
+# 4. Validate profile syntax, token, and MAC uniqueness
+vm-provisioner validate-site app-node-01
 
-### 6. Access and Teardown
-```bash
-# Connect to the newly provisioned guest
+# 5. Provision and boot the VM
+vm-provisioner create app-node-01 --wait
+
+# 6. Connect over SSH (keys pre-installed)
 ssh admin@<assigned-ip>
 
-# Check live state
-vm-provisioner status truenas-backup-vm
+# 7. Check live hypervisor state
+vm-provisioner status app-node-01
 
-# Stop and delete the VM definition when needed (zvol disk is preserved)
-vm-provisioner destroy truenas-backup-vm
-```
-
-### 7. Clean-Slate Scrub & Reinstall (Testing Workflow)
-
-When testing end-to-end provisioning from an empty slate, follow this scrub and reinstall procedure:
-
-#### Step 1: Scrub Existing State
-1. **Remove the VM on TrueNAS:**
-   ```bash
-   vm-provisioner destroy <site>
-   ```
-2. **Remove the ZFS Dataset/Zvol on TrueNAS:**
-   In the TrueNAS Web UI (**Datasets**), delete the parent dataset (e.g. `doombox/xcp-vm-backup`). This wipes the zvol and any uploaded ISOs.
-3. **Clear Cached SSH Host Key on WSL:**
-   Because a fresh OS install generates new SSH host keys, clear the old key for the target IP:
-   ```bash
-   ssh-keygen -R <assigned-ip>
-   ```
-
-#### Step 2: Run the Single-Command Automated Pipeline
-```bash
-vm-provisioner create <site> --stream --wait
-```
-
-This single command executes the complete pipeline:
-- Auto-detects that the parent dataset and zvol are missing, creating the parent dataset (`type: FILESYSTEM`) and the thin-provisioned sparse zvol (`type: VOLUME`, `sparse: true`).
-- Streams the cached, verified base OS image (`debian-12-generic-amd64.raw`) into the zvol over SSH with a live `dd` progress bar.
-- Generates and uploads `cidata.iso` (with `root` and `admin` passwords, Netplan DHCP, and a unique `instance-id`).
-- Creates the VM on TrueNAS (UEFI, DISK at `bootindex: 1`, virtual NIC on `br0`, CD-ROM at `bootindex: 2`, SPICE display).
-- Powers on the VM and monitors port 22 until SSH answers.
-
-#### Step 3: Verify Access
-```bash
-# SSH access (keys are accepted automatically):
-ssh admin@<assigned-ip>
-
-# Console login (via TrueNAS Serial Shell or Display):
-# Username: root (or admin)
-# Password: password
+# 8. Destroy VM definition when iterating
+vm-provisioner destroy app-node-01
 ```
 
 ---
@@ -438,48 +294,76 @@ autofs_timeout = 300
 
 ## Detailed Command & CLI Reference
 
+### Global Options
+Available on all `vm-provisioner` commands:
+* `-h, --help`: Show help message and command syntax.
+* `--version`: Show version number and exit.
+* `-v, --verbose`: Enable detailed DEBUG logging.
+* `--site-conf-dir DIR`: Custom site profile directory (defaults to `site-conf/` or `~/.config/vm-provisioner/site-conf/`).
+* `--secrets PATH`: Path to external secrets file (overrides default `~/.config/vm-provisioner/secrets/<site>.toml`).
+
+---
+
 ### `vm-provisioner create`
-- **Syntax**: `vm-provisioner create [SITE] [--output-dir DIR] [--wait] [--ssh-timeout SEC] [--stream] [--force] [--keep-cidata] [--grub-timeout [0-9]] [--console-log]`
-- **Purpose**: Fully automated provisioning pipeline. Builds `cidata.iso`, streams/creates the OS disk image, attaches network and storage devices, and powers on the VM.
-- **Options**:
-  - `--wait`: Blocks until dynamic IP is acquired and SSH port 22 is answering.
-  - `--keep-cidata`: Retains rendered manifests in `site-conf/<site>/artifacts/` and prevents automatic post-boot hot-unplug of the seed drive on the VM for debugging.
-  - `--grub-timeout [0-9]`: Holds the GRUB boot menu on screen for the specified number of seconds before autobooting (0 = default).
-  - `--console-log`: Streams all systemd service startups and Cloud-Init execution steps live to the graphical console window.
-- **Privileges**: User (WSL local).
-- **Example**:
+* **Syntax**: `vm-provisioner create [SITE] [options]`
+* **Purpose**: Fully automated provisioning pipeline. Builds `cidata.iso`, streams/creates the OS disk image, attaches network and storage devices, and powers on the VM.
+* **Options**:
+  * `site`: Site profile name from `site-conf/` (displays interactive menu if omitted).
+  * `--wait`: Blocks execution until dynamic IP is acquired and SSH port 22 is answering.
+  * `--ssh-timeout SEC`: Seconds to wait for SSH when `--wait` is enabled (default: 600).
+  * `--force`: Bypasses pre-flight MAC collision check warnings.
+  * `--stream`: Automatically streams verified base OS image over SSH/PUT before starting VM.
+  * `--no-stream`: Skips image streaming (assumes disk image is already written).
+  * `--output-dir DIR`: Directory to write `cidata.iso` (default: `site-conf/<site>/artifacts`).
+  * `--keep-cidata`: Retains rendered manifests in `artifacts/` and prevents post-boot hot-unplug of the seed drive for debugging.
+  * `--grub-timeout [0-9]`: Holds the GRUB boot menu on screen for the specified number of seconds before autobooting (0 = default).
+  * `--console-log`: Swaps primary console routing and streams all systemd startup units and Cloud-Init execution steps live to the graphical console window.
+* **Privileges**: User (WSL local).
+* **Example**:
   ```bash
   vm-provisioner create just-in-thyme --wait --keep-cidata --grub-timeout 5 --console-log
   ```
 
+### `vm-provisioner stream-image`
+* **Syntax**: `vm-provisioner stream-image [SITE]`
+* **Purpose**: Pre-creates the storage volume/zvol on the hypervisor and streams the verified base OS image over SSH with live progress.
+* **Example**:
+  ```bash
+  vm-provisioner stream-image truenas-test-vm
+  ```
+
 ### `vm-provisioner cleanup-seed`
-- **Syntax**: `vm-provisioner cleanup-seed [SITE]`
-- **Purpose**: Hot-unplugs and destroys the ephemeral NoCloud seed disk (`userdevice: 1`) and wipes its VDI from hypervisor storage after manual inspection is complete.
-- **Example**:
+* **Syntax**: `vm-provisioner cleanup-seed [SITE]`
+* **Purpose**: Manually hot-unplugs and destroys the ephemeral NoCloud seed disk (`userdevice: 1`) and wipes its VDI from hypervisor storage after debugging is finished.
+* **Example**:
   ```bash
   vm-provisioner cleanup-seed just-in-thyme
   ```
 
 ### `vm-provisioner status`
-- **Syntax**: `vm-provisioner status [SITE]`
-- **Purpose**: Queries live execution state directly from the hypervisor. Returns exit code 0 if running, 2 otherwise.
-- **Example**:
+* **Syntax**: `vm-provisioner status [SITE]`
+* **Purpose**: Queries live execution state directly from the hypervisor. Returns exit code 0 if running, 2 otherwise.
+* **Example**:
   ```bash
   vm-provisioner status just-in-thyme
   ```
 
 ### `vm-provisioner destroy`
-- **Syntax**: `vm-provisioner destroy [SITE]`
-- **Purpose**: Stops and deletes the VM definition from the hypervisor. On TrueNAS, zvol disk data is preserved for safety; on XCP-ng, VM metadata is cleanly removed.
-- **Example**:
+* **Syntax**: `vm-provisioner destroy [SITE]`
+* **Purpose**: Stops and deletes the VM definition from the hypervisor. On TrueNAS, zvol disk data is preserved for safety; on XCP-ng, VM metadata is cleanly removed.
+* **Example**:
   ```bash
   vm-provisioner destroy just-in-thyme
   ```
 
 ### `vm-provisioner rescue`
-- **Syntax**: `vm-provisioner rescue [SITE] [--iso ISO_NAME] [--sr SR_NAME] [--revert]`
-- **Purpose**: Reboots the VM off a rescue ISO (e.g. `erasestation_26.12_1.iso` from an ISO SR), keeping the provisioned OS disk attached as `/dev/xvda` for offline forensic examination. When passed `--revert`, ejects the rescue CD, restores the OS disk as bootable, and boots back into the regular OS.
-- **Example**:
+* **Syntax**: `vm-provisioner rescue [SITE] [--iso ISO_NAME] [--sr SR_NAME] [--revert]`
+* **Purpose**: Reboots the VM off a rescue ISO (e.g. `erasestation_26.12_1.iso` from an ISO SR), keeping the provisioned OS disk attached as `/dev/xvda` for offline forensic examination. When passed `--revert`, ejects the rescue CD, restores the OS disk as bootable, and boots back into the regular OS.
+* **Options**:
+  * `--iso ISO_NAME`: Rescue ISO name on the Storage Repository (default: `erasestation_26.12_1.iso`).
+  * `--sr SR_NAME`: Storage Repository containing the ISO (optional).
+  * `--revert`: Eject rescue ISO, restore OS disk bootability, and reboot back to regular OS.
+* **Example**:
   ```bash
   # Boot into rescue mode
   vm-provisioner rescue just-in-thyme --iso erasestation_26.12_1.iso
@@ -489,49 +373,60 @@ autofs_timeout = 300
   ```
 
 ### `vm-provisioner render-iso`
-- **Syntax**: `vm-provisioner render-iso [SITE] [-o OUT.iso] [--render-only]`
-- **Purpose**: Renders NoCloud `user-data`, `meta-data`, and `network-config`. When `--render-only` is passed, prints the exact configuration to stdout without building an ISO.
-- **Example**:
+* **Syntax**: `vm-provisioner render-iso [SITE] [-o OUT.iso] [--render-only] [--keep-cidata]`
+* **Purpose**: Renders NoCloud `user-data`, `meta-data`, and `network-config`. When `--render-only` is passed, prints the exact configuration to stdout without building an ISO.
+* **Options**:
+  * `-o, --output OUT`: Output ISO path (default: `site-conf/<site>/artifacts/cidata.iso`).
+  * `--render-only`: Print rendered text manifests to stdout instead of building the ISO file.
+  * `--keep-cidata`: Save individual rendered template manifests in `artifacts/` alongside `cidata.iso`.
+* **Example**:
   ```bash
   vm-provisioner render-iso just-in-thyme --render-only
   ```
 
 ### `vm-provisioner validate-site`
-- **Syntax**: `vm-provisioner validate-site [SITE]`
-- **Purpose**: Validates profile syntax, verifies credentials, and checks for MAC collisions across profiles and active network ARP caches.
-- **Example**:
+* **Syntax**: `vm-provisioner validate-site [SITE]`
+* **Purpose**: Validates profile syntax, verifies credentials, audits Cloud-Init user access, and checks for MAC collisions across profiles and active network ARP caches.
+* **Example**:
   ```bash
   vm-provisioner validate-site just-in-thyme
   ```
 
 ### `vm-provisioner generate-mac`
-- **Syntax**: `vm-provisioner generate-mac [--prefix PREFIX]`
-- **Purpose**: Generates a random, collision-free MAC address (default prefix `52:54:00`).
-- **Example**:
+* **Syntax**: `vm-provisioner generate-mac [--prefix PREFIX]`
+* **Purpose**: Generates a random, collision-free MAC address (default prefix `52:54:00`).
+* **Options**:
+  * `--prefix PREFIX`: Hardware MAC address prefix (default: `52:54:00`).
+* **Example**:
   ```bash
   vm-provisioner generate-mac
   ```
 
 ### `vm-provisioner get-image-hash`
-- **Syntax**: `vm-provisioner get-image-hash [TARGET] [--update]`
-- **Purpose**: Queries upstream distribution mirrors (Debian/Ubuntu) for official SHA256/SHA512 checksums. If `--update` is passed, writes the checksum directly into the site profile.
-- **Example**:
+* **Syntax**: `vm-provisioner get-image-hash [TARGET] [--update]`
+* **Purpose**: Queries upstream distribution mirrors (Debian/Ubuntu) for official SHA256/SHA512 checksums. If `--update` is passed, writes the checksum directly into the site profile.
+* **Options**:
+  * `target`: Site profile name or direct image URL (defaults to active site).
+  * `--update`: Automatically write the fetched checksum into `site-conf/<site>/vm-provisioner.conf`.
+* **Example**:
   ```bash
   vm-provisioner get-image-hash just-in-thyme --update
   ```
 
 ### `vm-provisioner show-path`
-- **Syntax**: `vm-provisioner show-path [SITE]`
-- **Purpose**: Displays the exact filesystem locations for a site profile's directory, `vm-provisioner.conf`, external secrets file, and generated artifacts without needing deep filesystem knowledge.
-- **Example**:
+* **Syntax**: `vm-provisioner show-path [SITE]`
+* **Purpose**: Displays the exact filesystem locations for a site profile's directory, `vm-provisioner.conf`, external secrets file, and generated artifacts without needing deep filesystem knowledge.
+* **Example**:
   ```bash
   vm-provisioner show-path just-in-thyme
   ```
 
 ### `vm-provisioner edit`
-- **Syntax**: `vm-provisioner edit [SITE] [--secrets]`
-- **Purpose**: Opens the site's `vm-provisioner.conf` (or external secrets file if `--secrets` is passed) in `$EDITOR` (or `nano`/`vim`), eliminating the need to memorize XDG directory paths.
-- **Example**:
+* **Syntax**: `vm-provisioner edit [SITE] [--secrets]`
+* **Purpose**: Opens the site's `vm-provisioner.conf` (or external secrets file if `--secrets` is passed) in `$EDITOR` (or `nano`/`vim`), eliminating the need to memorize XDG directory paths.
+* **Options**:
+  * `--secrets`: Open external secrets file instead of `vm-provisioner.conf`.
+* **Example**:
   ```bash
   # Edit main machine configuration
   vm-provisioner edit just-in-thyme
