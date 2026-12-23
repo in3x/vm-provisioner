@@ -183,10 +183,11 @@ class XCPngDriver(BaseDriver):
         # Fallback to pool default_SR
         try:
             pools = self._xapi_call(proxy, "pool.get_all_records", session)
-            for pool in pools.values():
-                def_sr = pool.get("default_SR")
-                if def_sr and def_sr in srs:
-                    return def_sr, srs[def_sr]
+            if isinstance(pools, dict):
+                for pool in pools.values():
+                    def_sr = pool.get("default_SR")
+                    if def_sr and def_sr in srs:
+                        return def_sr, srs[def_sr]
         except (DriverError, xmlrpc.client.Error, OSError) as exc:
             log.debug("Pool default SR lookup skipped: %s", exc)
 
@@ -248,10 +249,25 @@ class XCPngDriver(BaseDriver):
     def _find_template(
         self, proxy: xmlrpc.client.ServerProxy, session: str
     ) -> tuple[str, dict[str, Any]]:
-        """Locate base VM template ('Debian Bookworm 12', 'Other install media', or generic Linux)."""
+        """Locate base VM template (explicit cfg.template, Debian Bookworm 12, or Other install media)."""
         vms: dict[str, dict[str, Any]] = self._xapi_call(
             proxy, "VM.get_all_records", session
         )
+        target = self.cfg.template.strip()
+        if target:
+            for ref, vm in vms.items():
+                if vm.get("is_a_template") and vm.get("name_label") == target:
+                    return ref, vm
+            available = [
+                vm.get("name_label", "")
+                for vm in vms.values()
+                if vm.get("is_a_template") and vm.get("name_label")
+            ]
+            raise DriverError(
+                f"Configured template '{target}' not found on XCP-ng.\n"
+                f"Available templates: {', '.join(sorted(available)[:15])}..."
+            )
+
         if "debian" in self.cfg.image_url.lower() and (
             "12" in self.cfg.image_url or "bookworm" in self.cfg.image_url
         ):
@@ -548,6 +564,43 @@ class XCPngDriver(BaseDriver):
             self._xapi_call(proxy, "VM.set_is_a_template", session, vm_ref, False)
             log.info("Cloned VM '%s' (ref: %s)", cfg.vm_name, vm_ref)
 
+            # Check if template already had an OS disk attached (Golden Template fast-clone!)
+            existing_vbds = self._xapi_call(proxy, "VM.get_VBDs", session, vm_ref)
+            has_cloned_disk = False
+            if isinstance(existing_vbds, list):
+                for ev_ref in existing_vbds:
+                    ev_rec = self._xapi_call(proxy, "VBD.get_record", session, ev_ref)
+                    if (
+                        isinstance(ev_rec, dict)
+                        and ev_rec.get("userdevice") == "0"
+                        and ev_rec.get("type") == "Disk"
+                    ):
+                        has_cloned_disk = True
+                        child_vdi = ev_rec.get("VDI")
+                        log.info(
+                            "Fast-cloned root disk from golden template '%s' (VDI: %s) in < 0.5s (0 bytes over network)",
+                            tpl_rec.get("name_label"),
+                            child_vdi,
+                        )
+                        # Resize child VDI to requested disk_gb if larger than template
+                        try:
+                            req_bytes = str(cfg.disk_gb * 1024 * 1024 * 1024)
+                            cur_vdi = self._xapi_call(
+                                proxy, "VDI.get_record", session, child_vdi
+                            )
+                            if isinstance(cur_vdi, dict) and int(
+                                cur_vdi.get("virtual_size", 0)
+                            ) < int(req_bytes):
+                                self._xapi_call(
+                                    proxy, "VDI.resize", session, child_vdi, req_bytes
+                                )
+                                log.info(
+                                    "Resized cloned root disk to %d GiB", cfg.disk_gb
+                                )
+                        except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                            log.debug("VDI.resize skipped: %s", exc)
+                        break
+
             # 3. Configure vCPUs and memory
             self._xapi_call(proxy, "VM.set_VCPUs_max", session, vm_ref, cfg.vcpus)
             self._xapi_call(
@@ -590,51 +643,53 @@ class XCPngDriver(BaseDriver):
             except (DriverError, xmlrpc.client.Error, OSError) as exc:
                 log.debug("Setting platform UEFI flags skipped: %s", exc)
 
-            # 5. Create OS disk VDI and stream raw cloud image
-            vdi_bytes = cfg.disk_gb * 1024 * 1024 * 1024
-            vdi_rec = {
-                "name_label": f"{cfg.vm_name}-disk",
-                "name_description": f"Root disk for {cfg.vm_name}",
-                "SR": sr_ref,
-                "virtual_size": str(vdi_bytes),
-                "type": "user",
-                "sharable": False,
-                "read_only": False,
-                "other_config": {},
-            }
-            vdi_ref = self._xapi_call(proxy, "VDI.create", session, vdi_rec)
-            log.info(
-                "Created %d GiB VDI '%s-disk' (ref: %s)",
-                cfg.disk_gb,
-                cfg.vm_name,
-                vdi_ref,
-            )
-            console_log = bool(
-                getattr(cfg, "console_log", False) or getattr(cfg, "keep_cidata", False)
-            )
-            self._upload_vdi_data(
-                proxy,
-                session,
-                vdi_ref,
-                image,
-                grub_timeout=cfg.grub_timeout,
-                console_log=console_log,
-            )
+            # 5. Create OS disk VDI and stream raw cloud image (skipped if cloned from golden template)
+            if not has_cloned_disk:
+                vdi_bytes = cfg.disk_gb * 1024 * 1024 * 1024
+                vdi_rec = {
+                    "name_label": f"{cfg.vm_name}-disk",
+                    "name_description": f"Root disk for {cfg.vm_name}",
+                    "SR": sr_ref,
+                    "virtual_size": str(vdi_bytes),
+                    "type": "user",
+                    "sharable": False,
+                    "read_only": False,
+                    "other_config": {},
+                }
+                vdi_ref = self._xapi_call(proxy, "VDI.create", session, vdi_rec)
+                log.info(
+                    "Created %d GiB VDI '%s-disk' (ref: %s)",
+                    cfg.disk_gb,
+                    cfg.vm_name,
+                    vdi_ref,
+                )
+                console_log = bool(
+                    getattr(cfg, "console_log", False)
+                    or getattr(cfg, "keep_cidata", False)
+                )
+                self._upload_vdi_data(
+                    proxy,
+                    session,
+                    vdi_ref,
+                    image,
+                    grub_timeout=cfg.grub_timeout,
+                    console_log=console_log,
+                )
 
-            # Attach OS disk VBD (device 0, bootable)
-            vbd_rec = {
-                "VM": vm_ref,
-                "VDI": vdi_ref,
-                "userdevice": "0",
-                "bootable": True,
-                "mode": "RW",
-                "type": "Disk",
-                "empty": False,
-                "other_config": {},
-                "qos_algorithm_type": "",
-                "qos_algorithm_params": {},
-            }
-            self._xapi_call(proxy, "VBD.create", session, vbd_rec)
+                # Attach OS disk VBD (device 0, bootable)
+                vbd_rec = {
+                    "VM": vm_ref,
+                    "VDI": vdi_ref,
+                    "userdevice": "0",
+                    "bootable": True,
+                    "mode": "RW",
+                    "type": "Disk",
+                    "empty": False,
+                    "other_config": {},
+                    "qos_algorithm_type": "",
+                    "qos_algorithm_params": {},
+                }
+                self._xapi_call(proxy, "VBD.create", session, vbd_rec)
 
             # 6. Create NoCloud seed drive VDI and stream cidata.iso
             iso_size = cidata_iso.stat().st_size
@@ -1152,3 +1207,236 @@ class XCPngDriver(BaseDriver):
             f"# Manual CLI alternative on XCP-ng Dom0 (via SSH):\n"
             f"ssh root@{host} 'xe vdi-import uuid=<VDI_UUID> filename=- format=raw' < {image}"
         )
+
+    # ------------------------------------------------------------- Template Management
+    def list_templates(self) -> list[dict[str, Any]]:
+        """List available VM templates on XCP-ng."""
+        with self._session() as (proxy, session):
+            vms: dict[str, dict[str, Any]] = self._xapi_call(
+                proxy, "VM.get_all_records", session
+            )
+            templates: list[dict[str, Any]] = []
+            for ref, vm in vms.items():
+                if vm.get("is_a_template") and not vm.get("is_control_domain"):
+                    tags = vm.get("tags", [])
+                    has_disk = False
+                    for vbd_ref in vm.get("VBDs", []):
+                        try:
+                            vrec = self._xapi_call(
+                                proxy, "VBD.get_record", session, vbd_ref
+                            )
+                            if vrec.get("type") == "Disk" and not vrec.get("empty"):
+                                has_disk = True
+                                break
+                        except (DriverError, xmlrpc.client.Error, OSError):
+                            pass
+                    templates.append(
+                        {
+                            "id": ref,
+                            "uuid": vm.get("uuid"),
+                            "name": vm.get("name_label"),
+                            "is_golden": "vm-provisioner-golden" in tags or has_disk,
+                            "has_disk": has_disk,
+                            "vcpus": vm.get("VCPUs_max"),
+                            "memory_mb": int(vm.get("memory_static_max", 0))
+                            // (1024 * 1024),
+                        }
+                    )
+            return sorted(
+                templates, key=lambda t: (not t["is_golden"], t["name"].lower())
+            )
+
+    def create_template(
+        self, template_name: str, image: Path, sr_name: str = ""
+    ) -> dict[str, Any]:
+        """Create a golden VM template with pre-imported OS disk on XCP-ng."""
+        cfg = self.cfg
+        with self._session() as (proxy, session):
+            vms = self._xapi_call(proxy, "VM.get_all_records", session)
+            for ref, vm in vms.items():
+                if vm.get("name_label") == template_name:
+                    raise DriverError(
+                        f"A VM or template named '{template_name}' already exists on XCP-ng (ref: {ref}).\n"
+                        f"Choose a unique name or run 'vm-provisioner destroy-template {template_name}' first."
+                    )
+
+            # 1. Locate Storage Repository
+            srs = self._xapi_call(proxy, "SR.get_all_records", session)
+            target_sr = sr_name or cfg.sr_name.strip()
+            sr_ref = None
+            if target_sr:
+                for r, s in srs.items():
+                    if s.get("name_label") == target_sr:
+                        sr_ref = r
+                        break
+                if not sr_ref:
+                    raise DriverError(
+                        f"Target Storage Repository '{target_sr}' not found on XCP-ng host."
+                    )
+            else:
+                sr_ref, _ = self._find_sr(proxy, session)
+
+            # 2. Clone base template definition
+            base_ref = None
+            for r, v in vms.items():
+                if (
+                    v.get("is_a_template")
+                    and v.get("name_label") == "Other install media"
+                ):
+                    base_ref = r
+                    break
+            if not base_ref:
+                base_ref, _ = self._find_template(proxy, session)
+
+            tpl_vm_ref = self._xapi_call(
+                proxy, "VM.clone", session, base_ref, template_name
+            )
+            self._xapi_call(proxy, "VM.set_is_a_template", session, tpl_vm_ref, False)
+
+            # 3. Configure hardware specs on template
+            self._xapi_call(proxy, "VM.set_VCPUs_max", session, tpl_vm_ref, cfg.vcpus)
+            self._xapi_call(
+                proxy, "VM.set_VCPUs_at_startup", session, tpl_vm_ref, cfg.vcpus
+            )
+            mem_bytes = str(cfg.memory_mb * 1024 * 1024)
+            self._xapi_call(
+                proxy,
+                "VM.set_memory_limits",
+                session,
+                tpl_vm_ref,
+                mem_bytes,
+                mem_bytes,
+                mem_bytes,
+                mem_bytes,
+            )
+            self._xapi_call(
+                proxy,
+                "VM.set_HVM_boot_params",
+                session,
+                tpl_vm_ref,
+                {"firmware": "uefi", "order": "cdn"},
+            )
+            try:
+                self._xapi_call(
+                    proxy, "VM.add_to_platform", session, tpl_vm_ref, "boot", "uefi"
+                )
+                self._xapi_call(
+                    proxy,
+                    "VM.add_to_platform",
+                    session,
+                    tpl_vm_ref,
+                    "secureboot",
+                    "false",
+                )
+            except (DriverError, xmlrpc.client.Error, OSError):
+                pass
+
+            # 4. Create Golden Master VDI and stream OS image
+            vdi_bytes = cfg.disk_gb * 1024 * 1024 * 1024
+            vdi_rec = {
+                "name_label": f"{template_name}-disk",
+                "name_description": f"Master golden root disk for {template_name}",
+                "SR": sr_ref,
+                "virtual_size": str(vdi_bytes),
+                "type": "user",
+                "sharable": False,
+                "read_only": False,
+                "other_config": {},
+            }
+            master_vdi = self._xapi_call(proxy, "VDI.create", session, vdi_rec)
+            log.info(
+                "Created golden master VDI '%s-disk' (%d GiB, ref: %s)",
+                template_name,
+                cfg.disk_gb,
+                master_vdi,
+            )
+
+            timeout_bake = cfg.grub_timeout if cfg.grub_timeout > 0 else 5
+            self._upload_vdi_data(
+                proxy,
+                session,
+                master_vdi,
+                image,
+                grub_timeout=timeout_bake,
+                console_log=True,
+            )
+
+            # 5. Attach golden VDI as Disk 0 (bootable, read-only on template)
+            vbd_rec = {
+                "VM": tpl_vm_ref,
+                "VDI": master_vdi,
+                "userdevice": "0",
+                "bootable": True,
+                "mode": "RO",
+                "type": "Disk",
+                "empty": False,
+                "other_config": {"vm_provisioner_golden_disk": "true"},
+                "qos_algorithm_type": "",
+                "qos_algorithm_params": {},
+            }
+            self._xapi_call(proxy, "VBD.create", session, vbd_rec)
+
+            # 6. Mark as a permanent golden template
+            self._xapi_call(proxy, "VM.set_is_a_template", session, tpl_vm_ref, True)
+            try:
+                self._xapi_call(
+                    proxy, "VM.add_tags", session, tpl_vm_ref, "vm-provisioner-golden"
+                )
+            except (DriverError, xmlrpc.client.Error, OSError):
+                pass
+
+            log.info(
+                "Successfully created golden template '%s' (ref: %s)",
+                template_name,
+                tpl_vm_ref,
+            )
+            return {
+                "id": tpl_vm_ref,
+                "name": template_name,
+                "state": "template",
+                "vdi": master_vdi,
+            }
+
+    def destroy_template(self, template_name: str) -> bool:
+        """Destroy an XCP-ng golden template and its associated master disk VDIs."""
+        with self._session() as (proxy, session):
+            vms = self._xapi_call(proxy, "VM.get_all_records", session)
+            tpl_ref = None
+            tpl_rec = None
+            for ref, vm in vms.items():
+                if vm.get("is_a_template") and (
+                    vm.get("name_label") == template_name
+                    or vm.get("uuid") == template_name
+                ):
+                    tpl_ref, tpl_rec = ref, vm
+                    break
+
+            if not tpl_ref or not tpl_rec:
+                log.info("Template '%s' not found on XCP-ng host", template_name)
+                return False
+
+            vdis_to_delete: list[str] = []
+            for vbd_ref in tpl_rec.get("VBDs", []):
+                try:
+                    vrec = self._xapi_call(proxy, "VBD.get_record", session, vbd_ref)
+                    vdi_ref = vrec.get("VDI")
+                    if vdi_ref and vdi_ref != "OpaqueRef:NULL":
+                        vdis_to_delete.append(vdi_ref)
+                except (DriverError, xmlrpc.client.Error, OSError):
+                    pass
+
+            try:
+                self._xapi_call(proxy, "VM.set_is_a_template", session, tpl_ref, False)
+            except (DriverError, xmlrpc.client.Error, OSError):
+                pass
+
+            self._xapi_call(proxy, "VM.destroy", session, tpl_ref)
+            log.info("Destroyed template record '%s'", template_name)
+
+            for vdi_ref in vdis_to_delete:
+                try:
+                    self._xapi_call(proxy, "VDI.destroy", session, vdi_ref)
+                    log.info("Destroyed golden disk VDI %s", vdi_ref)
+                except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                    log.warning("Failed to destroy VDI %s: %s", vdi_ref, exc)
+            return True

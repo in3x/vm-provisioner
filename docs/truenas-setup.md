@@ -203,17 +203,106 @@ To perform an end-to-end scrub and re-install:
 
 ---
 
-## 4. Transitioning to the Production Path
+## 5. The Golden Template Fast-Clone Pattern (EXTREME DANGER: ZFS Clone Dependency Chains)
 
-Once development is complete and the VM is stable, transition from the development loop into production governance following the **2/3-Layer Deployment Model**:
+On TrueNAS SCALE, you can achieve sub-second VM instantiation and eliminate 3.0 GiB Wi-Fi transfers using ZFS snapshot fast-cloning (`zfs clone`). 
 
-1. **Layer 1: Host Machine (`vm-provisioner`)**
-   The VM is provisioned, thin-provisioned on ZFS, and reachable over SSH.
-2. **Layer 2: Application Payload (`admin/deploy.sh`)**
-   Deploy your application software (e.g. `xcp-ng-borg-backup` or `local-ca`) into `/opt/<app>/` via SSH using automated deployment scripts.
-3. **Layer 3: Fleet Maintenance (`updates-notify`) (Production Only)**
-   Install `updates-notify` on production nodes:
-   * Sets up automated background security patching via `unattended-upgrades`.
-   * Dispatches mobile notifications with one-tap upgrade buttons via `ntfy`.
-   * Coordinates conditional reboots when kernel updates require them.
-   * *Note*: Layer 3 is omitted during rapid development cycles and on air-gapped systems.
+However, ZFS clones introduce an **EXTREME DANGER** to your storage pool that every operator must understand:
+
+```mermaid
+flowchart TD
+    subgraph MasterTemplate [Golden Template Zvol]
+        MasterZvol[<pool>/vms/debian-12-golden-disk]
+        MasterSnap[<pool>/vms/debian-12-golden-disk@golden]
+        MasterZvol --> MasterSnap
+    end
+
+    subgraph ClonedVMs [Child VMs - Dependent Clones]
+        VM1[<pool>/vms/app-node-01-disk]
+        VM2[<pool>/vms/app-node-02-disk]
+    end
+
+    MasterSnap ==>|Origin Pointer: Hard ZFS Lock| VM1
+    MasterSnap ==>|Origin Pointer: Hard ZFS Lock| VM2
+
+    classDef danger fill:#ff4444,stroke:#333,stroke-width:2px,color:#fff;
+    class MasterSnap danger;
+```
+
+---
+
+### The Three Critical Dangers of ZFS Clones
+
+#### 1. Immutable Parent Snapshot Locking
+In ZFS, a child clone (`zfs.snapshot.clone`) is permanently tethered to its origin snapshot (`@golden`).
+* **ZFS strictly forbids deleting the parent snapshot while any child clone exists**.
+* If you run `zfs destroy <pool>/vms/debian-12-golden-disk@golden`, ZFS rejects it with:
+  ```text
+  cannot destroy '...': snapshot has dependent clones
+  ```
+
+#### 2. The Mass Destruction Hazard (`zfs destroy -R`)
+If an operator tries to bypass the lock using TrueNAS Web UI or command line recursive destruction (`zfs destroy -R` or `pool.dataset.delete` with `recursive=True`):
+* **ZFS WILL RECURSIVELY DESTROY ALL ACTIVE PRODUCTION VMS CLONED FROM THE TEMPLATE!**
+* A single command intended to delete the template can permanently eradicate your entire fleet of virtual machine disks.
+
+#### 3. The `zfs promote` Entanglement Minefield
+To decouple a clone from its parent, ZFS provides `zfs promote`. However, `zfs promote <child>` reverses the hierarchy: the child becomes the parent, the original template becomes a clone of the child, and all sibling VMs now depend on that child! If that child VM is ever deleted, the remaining VMs lose their backing blocks.
+
+---
+
+### Guardrails Implemented in `vm-provisioner`
+
+To accommodate this extreme danger safely, `vm-provisioner` enforces strict safety invariants:
+
+1. **Active Clone Dependency Audit**:
+   `vm-provisioner destroy-template` queries the TrueNAS API (`zfs.snapshot.query`) for active clones *before* attempting deletion. If any child VM is still attached to the snapshot, execution halts immediately with an explicit error listing every blocking VM.
+2. **Strictly Non-Recursive Deletion**:
+   `vm-provisioner` never issues recursive dataset deletion commands for templates.
+3. **Audit Your ZFS Dependencies**:
+   You can inspect all active clone dependencies directly on TrueNAS via SSH:
+   ```bash
+   ssh root@<truenas-host-ip> "zfs list -t snapshot -o name,clones"
+   ```
+
+---
+
+### Operational Walkthrough: Using TrueNAS Golden Templates
+
+#### Step 1: Ingest the Golden Template (One-Time Setup)
+Stream the 3.0 GiB base image once to TrueNAS to create the golden zvol and snapshot:
+```bash
+vm-provisioner create-template truenas-test-vm --name debian-12-golden
+```
+This creates:
+* `/dev/zvol/<pool>/vms/debian-12-golden-disk`
+* Snapshot: `<pool>/vms/debian-12-golden-disk@golden`
+
+#### Step 2: Instant VM Fast-Cloning
+In `~/.config/vm-provisioner/site-conf/<site>/vm-provisioner.conf`, declare the template:
+```toml
+[vm]
+name = "app-node-01"
+template = "debian-12-golden"
+vcpus = 2
+memory_mb = 4096
+disk_gb = 64
+```
+Run creation:
+```bash
+vm-provisioner create app-node-01 --wait
+```
+* TrueNAS clones the zvol in **0.01 seconds** (`zfs.snapshot.clone`).
+* The 3.0 GiB upload over Wi-Fi is **100% skipped**.
+* The VM boots in seconds.
+
+#### Step 3: Safe Template Decommissioning
+When upgrading base OS images, delete the child VMs first:
+```bash
+# 1. Destroy child VMs first
+vm-provisioner destroy app-node-01
+ssh root@<truenas-host-ip> "zfs destroy <pool>/vms/app-node-01-disk"
+
+# 2. Safely destroy the golden template (guardrail will verify 0 clones remain)
+vm-provisioner destroy-template truenas-test-vm --name debian-12-golden
+```

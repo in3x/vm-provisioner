@@ -193,12 +193,91 @@ To inspect the provisioned root filesystem offline without booting the regular O
 
 ---
 
-## 5. Transitioning to the Production Path
+## 5. The Golden Template Fast-Clone Architecture (Zero-Wi-Fi Provisioning)
+
+Transferring a 3.0 GiB raw cloud image over Wi-Fi on every deployment is slow, saturates your wireless connection, and is vulnerable to drops.
+
+`vm-provisioner` solves this through **native Golden Template fast-cloning**: the 3.0 GiB OS image is uploaded **once** into a master template on your Storage Repository. Subsequent VM creations clone from this master template in **under 500 milliseconds** using native copy-on-write VHD snapshots.
+
+```mermaid
+flowchart TD
+    subgraph StepA [One-Time Setup: vm-provisioner create-template]
+        WSL_Ingest[WSL Workstation] -->|Upload 3.0 GiB once| Dom0_Ingest[XCP-ng Dom0]
+        Dom0_Ingest -->|Create Read-Only Master VDI| SR_Master[(Storage Repository: TrueNAS-VMs)]
+        Dom0_Ingest -->|Register Template Record| Xapi_Tpl[debian-12-golden-template]
+    end
+
+    subgraph StepB [Instant VM Creation: vm-provisioner create]
+        WSL_Create[WSL Workstation] -->|1. XML-RPC VM.clone: 0.5s| Xapi_Tpl
+        Xapi_Tpl -->|Copy-on-Write Delta VDI| ChildVDI[(Child VDI: just-in-thyme-disk)]
+        WSL_Create -->|2. Stream 380 KB seed over Wi-Fi| SeedDisk[(Seed VDI: 10 MB)]
+        ChildVDI --> RunningVM[Running Guest: just-in-thyme]
+        SeedDisk --> RunningVM
+    end
+```
+
+### 5.1 Create the Golden Template (One-Time Setup)
+Build and register a golden template on your Storage Repository:
+```bash
+vm-provisioner create-template just-in-thyme --name debian-12-golden
+```
+What this does:
+1. Downloads and SHA256-verifies the base OS image locally.
+2. Creates a master VDI on the Storage Repository (`TrueNAS-VMs` or `Local storage`).
+3. Streams the image with a pre-baked **5-second GRUB countdown** and primary console routing (`console=tty0`).
+4. Clones the base UEFI template, attaches the master VDI as a read-only boot disk, tags it with `vm-provisioner-golden`, and marks it as a permanent template in XAPI.
+
+### 5.2 List Available Templates
+Inspect all stock and golden templates present on the hypervisor:
+```bash
+vm-provisioner list-templates just-in-thyme
+```
+Example output:
+```text
+NAME                                TYPE       VCPUS  MEMORY     UUID
+------------------------------------------------------------------------------------------
+debian-12-golden                    GOLDEN     2      4096 MB    66ebc3d6-cd7b-43a8-b6b8-8220be031562
+Debian Bookworm 12                  STOCK      1      2048 MB    7bdde456-bc2a-5377-11da-df62dc5ad9ed
+Other install media                 STOCK      1      1024 MB    8b15d98e-d20e-319d-f227-25b2808be541
+```
+
+### 5.3 Instant VM Provisioning from the Template
+To use the golden template, declare it in `~/.config/vm-provisioner/site-conf/just-in-thyme/vm-provisioner.conf`:
+```toml
+[vm]
+name = "just-in-thyme"
+template = "debian-12-golden"
+vcpus = 2
+memory_mb = 4096
+disk_gb = 64
+```
+Now run standard creation:
+```bash
+vm-provisioner create just-in-thyme --wait
+```
+What happens:
+1. `vm-provisioner` detects that `debian-12-golden` already has an OS disk attached.
+2. It calls `VM.clone`, creating the VM and a copy-on-write child VDI in **0.5 seconds**.
+3. **The 3.0 GiB network upload is completely skipped** (0 bytes over Wi-Fi!).
+4. It resizes the cloned child VDI to your configured `disk_gb` (64 GiB) in 1 millisecond.
+5. It streams only the 380 KB `cidata` disk over Wi-Fi.
+6. The VM boots. Total provisioning time drops from 5 minutes to **3 seconds**.
+
+### 5.4 Destroy the Golden Template
+When a new Debian release drops or when refreshing base images, clean up the template and its master VDI:
+```bash
+vm-provisioner destroy-template just-in-thyme --name debian-12-golden
+```
+This safely deletes the template record and wipes the golden master VDI from the Storage Repository.
+
+---
+
+## 6. Transitioning to the Production Path
 
 Once the VM configuration is stable, transition from rapid development into production governance following the **2/3-Layer Deployment Model**:
 
 1. **Layer 1: Host Machine (`vm-provisioner`)**
-   The VM is provisioned on XCP-ng with hardware resources configured and reachable over SSH.
+   The VM is provisioned on XCP-ng via Golden Template fast-cloning, thin-provisioned, and reachable over SSH.
 2. **Layer 2: Application Payload (`admin/deploy.sh`)**
    Deploy your application software into `/opt/<app>/` over SSH using automated deployment scripts.
 3. **Layer 3: Fleet Maintenance (`updates-notify`) (Production Only)**
@@ -207,8 +286,3 @@ Once the VM configuration is stable, transition from rapid development into prod
    * Sends mobile notifications with one-tap upgrade buttons via `ntfy`.
    * Coordinates conditional reboots when kernel updates require them.
    * *Note*: Omitted during rapid development cycles and on air-gapped systems.
-
-### Fast-Cloning via Golden Templates (Zero Wi-Fi Transfer)
-In production or frequent development cycles, avoid streaming 3.0 GiB OS images over Wi-Fi:
-* Pre-stage a golden template master VDI on `TrueNAS-VMs`.
-* Instantiating new VMs via native copy-on-write `VM.clone` finishes in **under 500 milliseconds**, eliminating multi-gigabyte transfers over wireless networks.

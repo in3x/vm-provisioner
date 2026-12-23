@@ -177,6 +177,48 @@ def cmd_rescue(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_create_template(args: argparse.Namespace) -> int:
+    _, cfg = _load(args)
+    driver = get_driver(cfg)
+    tpl_name = args.name or getattr(cfg, "template", "") or f"{cfg.site}-template"
+    image = fetch_image(cfg.image_url, cfg.image_sha256)
+    print(f"[*] Building golden template '{tpl_name}' on {cfg.driver}...")
+    res = driver.create_template(tpl_name, image, sr_name=args.sr or "")
+    print(f"[+] Golden template created successfully: {res}")
+    return 0
+
+
+def cmd_destroy_template(args: argparse.Namespace) -> int:
+    _, cfg = _load(args)
+    driver = get_driver(cfg)
+    tpl_name = args.name or getattr(cfg, "template", "") or f"{cfg.site}-template"
+    print(f"[*] Destroying golden template '{tpl_name}' on {cfg.driver}...")
+    ok = driver.destroy_template(tpl_name)
+    if ok:
+        print(f"[+] Successfully destroyed golden template '{tpl_name}'")
+    else:
+        print(f"[-] Template '{tpl_name}' not found on hypervisor")
+    return 0
+
+
+def cmd_list_templates(args: argparse.Namespace) -> int:
+    _, cfg = _load(args)
+    driver = get_driver(cfg)
+    templates = driver.list_templates()
+    if not templates:
+        print("No templates found on hypervisor.")
+        return 0
+    print(f"{'NAME':35} {'TYPE':10} {'VCPUS':6} {'MEMORY':10} {'UUID'}")
+    print("-" * 90)
+    for t in templates:
+        t_type = "GOLDEN" if t.get("is_golden") else "STOCK"
+        mem_str = f"{t.get('memory_mb', 0)} MB"
+        print(
+            f"{t['name']:35} {t_type:10} {t.get('vcpus', 1):<6} {mem_str:10} {t.get('uuid', '')}"
+        )
+    return 0
+
+
 def cmd_cleanup_seed(args: argparse.Namespace) -> int:
     _, cfg = _load(args)
     driver = get_driver(cfg)
@@ -537,6 +579,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_site(sp)
     sp.set_defaults(func=cmd_cleanup_seed)
+
+    sp = sub.add_parser(
+        "create-template",
+        help="Build a golden master VM template with pre-imported OS disk",
+    )
+    add_site(sp)
+    sp.add_argument("--name", help="Custom template name (default: <site>-template)")
+    sp.add_argument("--sr", help="Target Storage Repository name on hypervisor")
+    sp.set_defaults(func=cmd_create_template)
+
+    sp = sub.add_parser(
+        "destroy-template",
+        help="Delete a golden master VM template and its disk images",
+    )
+    add_site(sp)
+    sp.add_argument("--name", help="Template name to delete (default: <site>-template)")
+    sp.set_defaults(func=cmd_destroy_template)
+
+    sp = sub.add_parser(
+        "list-templates",
+        help="List available stock and golden templates on the hypervisor",
+    )
+    add_site(sp)
+    sp.set_defaults(func=cmd_list_templates)
 
     sp = sub.add_parser(
         "generate-mac",

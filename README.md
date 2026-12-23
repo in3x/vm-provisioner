@@ -15,11 +15,13 @@ lifecycle and profile management.
 
 Detailed architectural, technical, and operational specifications are available in `docs/`:
 
-- [**System Architecture & Topology**](docs/architecture.md): 4-tier model, WSL vs TrueNAS vs XCP-ng, 90/10 split, data flows, and account boundary segregation.
-- [**XCP-ng / XenServer Hypervisor Setup**](docs/xcpng-setup.md): Native XenAPI XML-RPC provisioning, Storage Repository selection, and NoCloud VDI seeding on XCP-ng.
-- [**Design & Specifications**](docs/design.md): Two-stage configuration lifecycle, deterministic site resolution, Netplan MAC matching, and driver lifecycle contracts.
-- [**Security & Threat Model**](docs/security.md): Security boundaries, token storage (`chmod 0600`), cryptographic SHA256 image verification, and guest hardening.
+- [**System Architecture & Topology**](docs/architecture.md): 4-tier model, WSL vs TrueNAS vs XCP-ng, 90/10 split, data flows, account boundary segregation, and Golden Template fast-clone topology.
+- [**TrueNAS SCALE Hypervisor Setup**](docs/truenas-setup.md): ZFS storage preparation, dedicated service account creation, physical console Linux bridge (`br0`) setup, minimal config, and full development lifecycle.
+- [**XCP-ng / XenServer Hypervisor Setup**](docs/xcpng-setup.md): Native XenAPI XML-RPC provisioning, Storage Repository selection, secondary virtual disk NoCloud seeding (`/dev/xvdb`), in-flight console/timeout stream patching, and Golden Template fast-cloning.
+- [**Design & Specifications**](docs/design.md): Two-stage XDG configuration lifecycle, deterministic site resolution, Netplan MAC matching, in-flight byte patching (`_ImageStreamPatcher`), and secondary disk ephemeral wipe.
+- [**Security & Threat Model**](docs/security.md): Security boundaries, external secrets (`chmod 0600`), cryptographic SHA256 image verification, ephemeral bootstrap secret wiping, and guest hardening.
 - [**Anti-Patterns Catalog**](docs/anti-patterns.md): Documented architectural traps, failed patterns, and approved alternatives.
+- [**Core Specification (v4)**](SPEC_VM_PROVISIONER-v4.md): Canonical technical specification, phase roadmap, and architectural compliance criteria.
 
 ---
 
@@ -88,15 +90,24 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
 
 ```text
 vm-provisioner/
-├── conf/vm-provisioner.conf        # Canonical upstream TOML template
-├── site-conf/<site>/               # Concrete profiles (jj-ignored; holds api-token, 0600)
+├── conf/
+│   ├── vm-provisioner.conf         # Canonical upstream TOML template
+│   └── secrets.toml                # Upstream secrets template with placeholders
 ├── admin/site-profile.sh           # Two-stage profile creator & upstream merge tool
 ├── cloud-init/*.tpl                # NoCloud user-data / meta-data / network-config
-├── docs/                           # Architecture, design, and security specifications
+├── docs/                           # Architecture, design, security, and hypervisor guides
+│   ├── architecture.md             # Topology & 90/10 split
+│   ├── design.md                   # Technical specs & stream patcher
+│   ├── security.md                 # Threat model & secret eradication
+│   ├── truenas-setup.md            # TrueNAS SCALE hypervisor guide
+│   ├── xcpng-setup.md              # XCP-ng / XenServer hypervisor guide
+│   └── anti-patterns.md            # Documented failure modes & traps
 ├── src/vm_provisioner/             # Stdlib-only engine + drivers/
 ├── scripts/                        # build-zipapp.sh, install.sh, uninstall.sh, self-backup.sh
-└── tests/test_provisioner.py       # Stdlib unittest suite (52 tests)
+└── tests/                          # Stdlib unittest suite (84 tests)
 ```
+
+> **User State (Outside Repository)**: Concrete site profiles and credentials live permanently outside the git worktree under `~/.config/vm-provisioner/site-conf/<site>/` and `~/.config/vm-provisioner/secrets/<site>.toml` (`chmod 0600`).
 
 ---
 
@@ -330,6 +341,33 @@ Available on all `vm-provisioner` commands:
 * **Example**:
   ```bash
   vm-provisioner stream-image truenas-test-vm
+  ```
+
+### `vm-provisioner create-template`
+* **Syntax**: `vm-provisioner create-template [SITE] [--name TEMPLATE_NAME] [--sr SR_NAME]`
+* **Purpose**: Builds a golden master VM template on the hypervisor. Streams the 3.0 GiB OS image once with pre-baked 5-second GRUB menu and VGA console routing, registers the master VDI as read-only, and enables sub-second copy-on-write fast-cloning.
+* **Options**:
+  * `--name TEMPLATE_NAME`: Custom template label (defaults to `<site>-template`).
+  * `--sr SR_NAME`: Target Storage Repository name on hypervisor (defaults to site's configured `sr_name`).
+* **Example**:
+  ```bash
+  vm-provisioner create-template just-in-thyme --name debian-12-golden
+  ```
+
+### `vm-provisioner destroy-template`
+* **Syntax**: `vm-provisioner destroy-template [SITE] [--name TEMPLATE_NAME]`
+* **Purpose**: Deletes a golden master VM template and wipes its underlying master disk VDI from the Storage Repository.
+* **Example**:
+  ```bash
+  vm-provisioner destroy-template just-in-thyme --name debian-12-golden
+  ```
+
+### `vm-provisioner list-templates`
+* **Syntax**: `vm-provisioner list-templates [SITE]`
+* **Purpose**: Queries and displays all available stock and golden templates on the hypervisor, showing vCPUs, memory, and disk presence.
+* **Example**:
+  ```bash
+  vm-provisioner list-templates just-in-thyme
   ```
 
 ### `vm-provisioner cleanup-seed`

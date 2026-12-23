@@ -667,6 +667,92 @@ class TestDrivers(unittest.TestCase):
         files = render_all(cfg)
         self.assertIn("output: {all: '| tee -a /dev/console'}", files["user-data"])
 
+    def test_xcpng_list_and_manage_templates(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-tpl", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-tpl")
+        d = XCPngDriver(cfg)
+
+        with (
+            mock.patch.object(d, "_session") as sess,
+            mock.patch.object(d, "_xapi_call") as xcall,
+            mock.patch.object(d, "_upload_vdi_data"),
+        ):
+            mock_proxy = mock.MagicMock()
+            sess.return_value.__enter__.return_value = (mock_proxy, "session-123")
+
+            def mock_call(proxy, method, session, *args):
+                if method == "VM.get_all_records":
+                    return {
+                        "VM:1": {
+                            "name_label": "Debian Bookworm 12",
+                            "is_a_template": True,
+                            "is_control_domain": False,
+                            "tags": [],
+                            "VBDs": [],
+                            "uuid": "u1",
+                        },
+                        "VM:2": {
+                            "name_label": "debian-golden",
+                            "is_a_template": True,
+                            "is_control_domain": False,
+                            "tags": ["vm-provisioner-golden"],
+                            "VBDs": ["VBD:1"],
+                            "uuid": "u2",
+                        },
+                    }
+                if method == "VBD.get_record":
+                    return {"type": "Disk", "empty": False, "VDI": "VDI:1"}
+                if method == "SR.get_all_records":
+                    return {"SR:1": {"name_label": "Local storage"}}
+                if method == "VM.clone":
+                    return "VM:NEW_TPL"
+                if method == "VDI.create":
+                    return "VDI:GOLDEN"
+                if method == "VBD.create":
+                    return "VBD:NEW"
+                return "OK"
+
+            xcall.side_effect = mock_call
+            templates = d.list_templates()
+            self.assertEqual(len(templates), 2)
+            self.assertTrue(templates[0]["is_golden"])
+
+            # Test create template
+            dummy_img = self.tmp / "dummy.raw"
+            dummy_img.write_bytes(b"DATA")
+            res = d.create_template("debian-new-golden", dummy_img)
+            self.assertEqual(res["state"], "template")
+            self.assertEqual(res["vdi"], "VDI:GOLDEN")
+
+            # Test destroy template
+            ok = d.destroy_template("debian-golden")
+            self.assertTrue(ok)
+
+    def test_truenas_template_create_and_destroy_with_clone_safety(self):
+        d = TrueNASDriver(self.cfg)
+        with (
+            mock.patch.object(d, "_call") as mock_call,
+            mock.patch.object(d, "_dataset_exists", return_value=True),
+            mock.patch.object(d, "stream_image"),
+        ):
+            mock_call.return_value = []
+            dummy_img = self.tmp / "dummy.raw"
+            dummy_img.write_bytes(b"DATA")
+
+            # 1. Test create template
+            res = d.create_template("tn-golden", dummy_img)
+            self.assertEqual(res["state"], "template")
+
+            # 2. Test destroy template blocked when active clones exist (Extreme Danger guardrail)
+            mock_call.return_value = [{"clones": ["tank/vms/child-vm-1-disk"]}]
+            with self.assertRaises(DriverError):
+                d.destroy_template("tn-golden")
+
+            # 3. Test destroy template succeeds when no clones exist
+            mock_call.return_value = [{"clones": []}]
+            ok = d.destroy_template("tn-golden")
+            self.assertTrue(ok)
+
     def test_unknown_driver(self):
         cfg_dir = make_site_dir(self.tmp, "weird", driver="xcpng")
         cfg = load_cfg(cfg_dir, "weird")

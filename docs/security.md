@@ -56,6 +56,14 @@ This document outlines the security architecture, threat model, permission struc
   - **Deterministic Byte Preservation**: In-flight stream modifications (`--grub-timeout [0-9]`) strictly enforce identical byte-length substitution. This eliminates memory/buffer overrun vulnerabilities and guarantees that ext4 inode pointers and block allocations remain mathematically aligned.
   - **Golden Template Immutability**: Golden master template VDIs are marked read-only. Child VMs run on isolated copy-on-write delta VDIs, guaranteeing that child VM mutations (such as local `update-grub` runs or root filesystem updates) can never modify the golden master image.
 
+### Boundary 6: ZFS Storage Clone Dependency & Mass Deletion Hazard
+- **Threat**: Accidental cascade destruction of all active virtual machine disks when managing or decommissioning TrueNAS ZFS golden templates.
+- **Vulnerability**: In ZFS, child clones (`zfs clone`) are bound to their parent snapshot. Executing recursive destruction (`zfs destroy -R` or `recursive=True`) on a parent dataset permanently eradicates every child VM disk on the pool.
+- **Controls**:
+  - `vm-provisioner destroy-template` actively queries `zfs.snapshot.query` for dependent clones before deleting any dataset.
+  - If any active child VMs exist, deletion is hard-blocked with an explicit `EXTREME DANGER` error listing the blocking child volumes.
+  - Non-recursive deletion: `vm-provisioner` strictly forbids recursive ZFS dataset deletion calls on template datasets.
+
 ---
 
 ## 2. TrueNAS User Account & API Token Hardening

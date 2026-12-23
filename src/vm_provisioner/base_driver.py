@@ -74,3 +74,21 @@ class BaseDriver(abc.ABC):
         raise NotImplementedError(
             f"Driver '{self.name}' does not implement revert_rescue."
         )
+
+    def create_template(
+        self, template_name: str, image: Path, sr_name: str = ""
+    ) -> dict[str, Any]:
+        """Create a golden VM template with pre-imported OS disk on hypervisor."""
+        raise NotImplementedError(
+            f"Driver '{self.name}' does not implement create_template."
+        )
+
+    def destroy_template(self, template_name: str) -> bool:
+        """Destroy a golden VM template and its associated disk images."""
+        raise NotImplementedError(
+            f"Driver '{self.name}' does not implement destroy_template."
+        )
+
+    def list_templates(self) -> list[dict[str, Any]]:
+        """List available VM templates on the hypervisor."""
+        return []

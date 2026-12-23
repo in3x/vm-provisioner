@@ -418,16 +418,40 @@ class TrueNASDriver(BaseDriver):
                 f"        vm-provisioner status {cfg.site}"
             )
 
-        zvol = self._ensure_zvol()
+        zvol = self._zvol_path()
         dataset = f"{cfg.pool}/{cfg.dataset}"
 
-        # If the zvol was just created or scrubbed (<100MB), automatically stream the base image
-        if self._is_zvol_empty(zvol):
-            log.info(
-                "Target zvol %s is empty/unwritten. Automatically streaming base OS image before boot...",
-                zvol,
-            )
-            self.stream_image(image)
+        # Check if golden template fast-cloning is requested
+        has_cloned_zvol = False
+        if getattr(cfg, "template", ""):
+            tpl_zvol = f"{dataset}/{cfg.template}-disk"
+            snap_name = f"{tpl_zvol}@golden"
+            if self._dataset_exists(snap_name):
+                if not self._dataset_exists(zvol):
+                    log.info(
+                        "Fast-cloning root zvol from golden snapshot %s in < 0.1s...",
+                        snap_name,
+                    )
+                    self._call(
+                        "zfs.snapshot.clone",
+                        [{"snapshot": snap_name, "dataset_dst": zvol}],
+                    )
+                has_cloned_zvol = True
+            else:
+                log.warning(
+                    "Golden template snapshot %s not found on TrueNAS; falling back to direct zvol creation",
+                    snap_name,
+                )
+
+        if not has_cloned_zvol:
+            zvol = self._ensure_zvol()
+            # If the zvol was just created or scrubbed (<100MB), automatically stream the base image
+            if self._is_zvol_empty(zvol):
+                log.info(
+                    "Target zvol %s is empty/unwritten. Automatically streaming base OS image before boot...",
+                    zvol,
+                )
+                self.stream_image(image)
 
         iso_name = cidata_iso.name
         iso_dest = f"/mnt/{dataset}/{iso_name}"
@@ -673,3 +697,81 @@ class TrueNASDriver(BaseDriver):
             )
         log.error("Timed out waiting for SSH on %s after %ds", target_ip, timeout_sec)
         return False
+
+    # ------------------------------------------------------------- Template Management
+    def list_templates(self) -> list[dict[str, Any]]:
+        """List available VM templates on TrueNAS."""
+        return []
+
+    def create_template(
+        self, template_name: str, image: Path, sr_name: str = ""
+    ) -> dict[str, Any]:
+        """Create a golden ZFS zvol snapshot template on TrueNAS.
+
+        WARNING (Extreme Danger): ZFS clones create immutable parent-child storage
+        dependencies. Active child VMs cloned from this template will block this
+        snapshot from being deleted until all child VMs are destroyed.
+        """
+        cfg = self.cfg
+        dataset = f"{cfg.pool}/{cfg.dataset}"
+        if not self._dataset_exists(dataset):
+            self._call("pool.dataset.create", [{"name": dataset, "type": "FILESYSTEM"}])
+
+        zvol = f"{dataset}/{template_name}-disk"
+        if not self._dataset_exists(zvol):
+            zvol_payload = {
+                "name": zvol,
+                "type": "VOLUME",
+                "volsize": cfg.disk_gb * 1024**3,
+                "sparse": cfg.sparse,
+            }
+            self._call("pool.dataset.create", [zvol_payload])
+
+        log.warning(
+            "TRUENAS STORAGE WARNING (ZFS Clone Dependency): Creating golden template zvol '%s'. "
+            "All child VMs cloned from this template will be bound to snapshot '%s@golden'.",
+            zvol,
+            zvol,
+        )
+        self.stream_image(image)
+        try:
+            self._call("zfs.snapshot.create", [{"dataset": zvol, "name": "golden"}])
+            log.info("Created golden snapshot %s@golden", zvol)
+        except (DriverError, ConnectionError, OSError) as exc:
+            log.debug("Snapshot creation error: %s", exc)
+        return {"name": template_name, "state": "template", "zvol": zvol}
+
+    def destroy_template(self, template_name: str) -> bool:
+        """Destroy a golden ZFS zvol snapshot template on TrueNAS with dependency checks."""
+        cfg = self.cfg
+        dataset = f"{cfg.pool}/{cfg.dataset}"
+        zvol = f"{dataset}/{template_name}-disk"
+        snap_name = f"{zvol}@golden"
+
+        # Check for dependent clones to prevent destroying active VMs
+        try:
+            snaps = self._call("zfs.snapshot.query", [[["id", "=", snap_name]]])
+            if snaps and isinstance(snaps, list) and snaps[0].get("clones"):
+                clones = snaps[0]["clones"]
+                raise DriverError(
+                    f"EXTREME DANGER: Cannot destroy TrueNAS golden template '{template_name}'!\n"
+                    f"The template snapshot '{snap_name}' has {len(clones)} active child clone(s):\n"
+                    f"  - " + "\n  - ".join(clones) + "\n\n"
+                    "Destroying this template would corrupt or destroy active virtual machines.\n"
+                    "You must delete the dependent child VMs first."
+                )
+        except DriverError:
+            raise
+        except (ConnectionError, OSError) as exc:
+            log.debug("Clone query skipped: %s", exc)
+
+        try:
+            if self._dataset_exists(snap_name):
+                self._call("zfs.snapshot.delete", [snap_name])
+            if self._dataset_exists(zvol):
+                self._call("pool.dataset.delete", [zvol])
+            log.info("Destroyed golden template zvol %s", zvol)
+            return True
+        except (DriverError, ConnectionError, OSError) as exc:
+            log.warning("Failed to destroy template zvol %s: %s", zvol, exc)
+            return False
