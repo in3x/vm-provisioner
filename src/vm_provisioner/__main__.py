@@ -116,7 +116,13 @@ def cmd_create(args: argparse.Namespace) -> int:
                 f"[-] SSH did not come up within {args.ssh_timeout}s", file=sys.stderr
             )
             return 1
-        print(f"[+] SSH is up on {cfg.ip}:22")
+        target_display = f"{cfg.ip}:22" if cfg.ip else "discovered guest IP"
+        print(f"[+] SSH is up on {target_display}")
+        if not keep_cidata and iso.is_file():
+            try:
+                iso.unlink()
+            except OSError:
+                pass
     return 0
 
 
@@ -252,7 +258,9 @@ def cmd_validate_site(args: argparse.Namespace) -> int:
         f"    network mode={cfg.net_mode} ip={cfg.ip or '-'} gateway={cfg.gateway or '-'}"
     )
 
-    sec_source = str(cfg.secrets.source_path or "site-conf/<site>/api-token")
+    sec_source = (
+        str(cfg.secrets.source_path) if cfg.secrets.source_path else "none (missing)"
+    )
     print(f"[+] Secrets verified: {sec_source} (type: {cfg.secrets.source_type})")
     print("    - Hypervisor token: set")
 
@@ -266,7 +274,6 @@ def cmd_validate_site(args: argparse.Namespace) -> int:
         print(
             f"    - {r['username']} (UID {r['uid']}, {r['role']}): {key_str}, {pw_str}"
         )
-    return 0
 
     conflicts = check_mac_collisions(
         cfg.mac_address,

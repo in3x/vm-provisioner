@@ -65,9 +65,10 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
     all systemd startup units and Cloud-Init execution steps live to the graphical screen.
 - **Golden Template Fast-Clone Architecture (Zero-Wi-Fi Provisioning):**
   To avoid transferring 3.0 GiB OS images over wireless connections on every deployment,
-  the master OS disk can be staged once as a golden template on `TrueNAS-VMs` (or local NVMe).
-  New VMs are created via native copy-on-write `VM.clone` in **under 500 milliseconds**, leaving
-  only the tiny 380 KB Cloud-Init seed to traverse the network.
+  the master OS disk can be staged once as a golden template on hypervisor storage:
+  - **XCP-ng**: Native copy-on-write `VM.clone` of a registered golden template record with read-only parent VDI on Dom0/SR, paired with an ephemeral secondary virtual disk (`/dev/xvdb`) for NoCloud `cidata`.
+  - **TrueNAS SCALE**: Native `zfs.snapshot.clone` of `<pool>/<dataset>/<template>-disk@golden` zvol, paired with a virtual SATA CD-ROM ISO for NoCloud `cidata`.
+  New VMs are created in **under 500 milliseconds**, leaving only the tiny 380 KB Cloud-Init seed to traverse the network.
 - **Cross-hypervisor networking & collision prevention:**
   `cloud-init/network-config.tpl` matches NICs by **MAC address**
   (`match: { macaddress: "..." }`) in Netplan v2 — never by kernel interface name
@@ -345,7 +346,7 @@ Available on all `vm-provisioner` commands:
 
 ### `vm-provisioner create-template`
 * **Syntax**: `vm-provisioner create-template [SITE] [--name TEMPLATE_NAME] [--sr SR_NAME]`
-* **Purpose**: Builds a golden master VM template on the hypervisor. Streams the 3.0 GiB OS image once with pre-baked 5-second GRUB menu and VGA console routing, registers the master VDI as read-only, and enables sub-second copy-on-write fast-cloning.
+* **Purpose**: Builds a golden master VM template on the hypervisor (XCP-ng template record + read-only master VDI, or TrueNAS zvol `@golden` snapshot). Streams the 3.0 GiB OS image once with pre-baked 5-second GRUB menu and VGA console routing, and enables sub-second copy-on-write fast-cloning.
 * **Options**:
   * `--name TEMPLATE_NAME`: Custom template label (defaults to `<site>-template`).
   * `--sr SR_NAME`: Target Storage Repository name on hypervisor (defaults to site's configured `sr_name`).
@@ -356,7 +357,7 @@ Available on all `vm-provisioner` commands:
 
 ### `vm-provisioner destroy-template`
 * **Syntax**: `vm-provisioner destroy-template [SITE] [--name TEMPLATE_NAME]`
-* **Purpose**: Deletes a golden master VM template and wipes its underlying master disk VDI from the Storage Repository.
+* **Purpose**: Deletes a golden master VM template and wipes its underlying master disk from the hypervisor storage pool. On TrueNAS, fails closed and hard-blocks deletion if any active child clones depend on the snapshot.
 * **Example**:
   ```bash
   vm-provisioner destroy-template just-in-thyme --name debian-12-golden

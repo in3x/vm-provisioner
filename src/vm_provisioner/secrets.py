@@ -16,7 +16,11 @@ from __future__ import annotations
 import logging
 import os
 import stat
-import tomllib
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:
+    tomllib = None
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -121,8 +125,13 @@ def load_secrets(
         )
 
     # Structured TOML parser
-    with open(path, "rb") as f:
-        data = tomllib.load(f)
+    if tomllib is not None:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    else:
+        from .config import _parse_toml_subset
+
+        data = _parse_toml_subset(path.read_text(encoding="utf-8"))
 
     # Extract hypervisor credentials
     hv = data.get("hypervisor", {})
@@ -240,7 +249,7 @@ def audit_user_access(
                     "username": u.username,
                     "role": "local_user",
                     "uid": u.uid,
-                    "homedir": f"/home/{u.username}",
+                    "homedir": u.homedir,
                     "has_ssh_key": u_has_key,
                     "key_count": len(u.ssh_authorized_keys),
                     "has_password": u_has_pw,

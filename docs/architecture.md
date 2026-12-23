@@ -172,11 +172,39 @@ By configuring Netplan v2 to match on hardware MAC address (`match: { macaddress
 172	    SeedDisk -->|Attach as userdevice 1| RunningVM
 173	```
 174	
-175	### Lifecycle Operations:
-176	1. **One-Time Master Ingestion (`create-template`)**: The pristine OS image is uploaded once to the Storage Repository and configured as a read-only template with a default 5-second GRUB window.
-177	2. **Instant Sub-Second Provisioning (`create`)**: `VM.clone` clones the template and instantiates a copy-on-write child VDI in **under 500 milliseconds**.
-178	3. **Minimal Over-The-Air Data**: Only the 380 KB Cloud-Init seed travels over Wi-Fi, reducing total VM deployment time from ~5 minutes to **under 5 seconds**.
-179	4. **Steady-State Autonomy**: Cloud-Init applies the site profile's specific `grub_timeout` into `/etc/default/grub.d/99-timeout.cfg` on the child VDI; the master template remains pristine and locked.
+### Hypervisor Fast-Clone & Seeding Matrix
+
+| Hypervisor | Fast-Clone Primitive | Master Storage Object | Child VM Storage | NoCloud Seed Media | Ephemeral Cleanup Method |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **XCP-ng / XenServer** | Native XenAPI `VM.clone` | Read-only Golden Template Record + Master VDI | Thin CoW delta VDI on Dom0 / SR | Secondary virtual disk (`/dev/xvdb`, `userdevice: 1`) | `VBD.unplug` + `VDI.destroy` on SSH boot |
+| **TrueNAS SCALE** | Native ZFS `zfs.snapshot.clone` | `<pool>/<dataset>/<template>-disk@golden` | Cloned zvol (`/dev/zvol/<pool>/<dataset>/<vm>-disk`) | Virtual SATA CD-ROM (`cidata.iso` upload) | Local ISO wipe on SSH boot |
+
+### TrueNAS SCALE ZFS Fast-Clone Topology
+
+```mermaid
+flowchart TD
+    subgraph StoragePool [TrueNAS ZFS Storage Pool]
+        MasterZvol[<pool>/<dataset>/debian-12-golden-disk]
+        MasterSnap[<pool>/<dataset>/debian-12-golden-disk@golden]
+        MasterZvol --> MasterSnap
+        ChildZvol[<pool>/<dataset>/app-node-01-disk]
+        MasterSnap -.->|Copy-on-Write Origin Lock| ChildZvol
+    end
+
+    subgraph Compute [TrueNAS KVM Middleware]
+        VM[KVM Virtual Machine - app-node-01]
+        CDROM[SATA CD-ROM - cidata.iso]
+    end
+
+    VM -->|bootindex 1: VirtIO Disk| ChildZvol
+    VM -->|bootindex 2: NoCloud Seed| CDROM
+```
+
+### Lifecycle Operations:
+1. **One-Time Master Ingestion (`create-template`)**: The pristine OS image is uploaded once to the Storage Repository (XCP-ng) or streamed to a master zvol with `@golden` snapshot (TrueNAS), configured with a default 5-second GRUB window.
+2. **Instant Sub-Second Provisioning (`create`)**: `VM.clone` (XCP-ng) or `zfs.snapshot.clone` (TrueNAS) clones the template in **under 500 milliseconds**.
+3. **Minimal Over-The-Air Data**: Only the 380 KB Cloud-Init seed travels over Wi-Fi, reducing total VM deployment time from ~5 minutes to **under 5 seconds**.
+4. **Steady-State Autonomy**: Cloud-Init applies the site profile's specific `grub_timeout` into `/etc/default/grub.d/99-timeout.cfg` on the child disk; the master template remains pristine and locked.
 
 ---
 

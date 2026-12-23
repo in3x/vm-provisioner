@@ -306,3 +306,20 @@ ssh root@<truenas-host-ip> "zfs destroy <pool>/vms/app-node-01-disk"
 # 2. Safely destroy the golden template (guardrail will verify 0 clones remain)
 vm-provisioner destroy-template truenas-test-vm --name debian-12-golden
 ```
+
+#### Step 4: Detaching a Long-Lived VM from the Golden Template (`zfs send` / `zfs receive`)
+If an ephemeral VM evolves into a permanent production host, you can sever its storage dependency on the `@golden` snapshot without downtime:
+
+1. Create a point-in-time snapshot of the child zvol:
+   ```bash
+   ssh root@<truenas-host-ip> "zfs snapshot <pool>/vms/app-node-01-disk@detach"
+   ```
+2. Replicate it to a new standalone zvol (creates a fully independent block sequence):
+   ```bash
+   ssh root@<truenas-host-ip> "zfs send <pool>/vms/app-node-01-disk@detach | zfs receive <pool>/vms/app-node-01-standalone-disk"
+   ```
+3. Swap the zvol in place:
+   ```bash
+   ssh root@<truenas-host-ip> "zfs destroy <pool>/vms/app-node-01-disk && zfs rename <pool>/vms/app-node-01-standalone-disk <pool>/vms/app-node-01-disk"
+   ```
+The child zvol is now a standalone volume with zero origin links to `<pool>/vms/debian-12-golden-disk@golden`, freeing the golden template to be upgraded or deleted.

@@ -203,7 +203,10 @@ class TrueNASDriver(BaseDriver):
 
     def _dataset_exists(self, name: str) -> bool:
         try:
-            res = self._call("pool.dataset.query", [[["id", "=", name]]])
+            if "@" in name:
+                res = self._call("zfs.snapshot.query", [[["id", "=", name]]])
+            else:
+                res = self._call("pool.dataset.query", [[["id", "=", name]]])
             return bool(res)
         except (DriverError, ConnectionError, OSError):
             return False
@@ -256,9 +259,9 @@ class TrueNASDriver(BaseDriver):
             ],
         }
 
-    def image_stream_command(self, image: Path) -> str:
+    def image_stream_command(self, image: Path, target_zvol: str | None = None) -> str:
         """Return the SSH one-liner to stream the verified base image to the zvol."""
-        zvol = self._zvol_path()
+        zvol = target_zvol or self._zvol_path()
         host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
         return f"ssh root@{host} 'dd of=/dev/zvol/{zvol} bs=4M status=progress conv=fsync' < {image}"
 
@@ -296,11 +299,11 @@ class TrueNASDriver(BaseDriver):
             log.debug("Check zvol size failed: %s", exc)
         return False
 
-    def stream_image(self, image: Path) -> None:
+    def stream_image(self, image: Path, target_zvol: str | None = None) -> None:
         """Stream the verified raw cloud image to the TrueNAS zvol over SSH."""
         import subprocess
 
-        zvol = self._ensure_zvol()
+        zvol = target_zvol if target_zvol else self._ensure_zvol()
         host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
         cmd = [
             "ssh",
@@ -315,7 +318,7 @@ class TrueNASDriver(BaseDriver):
             raise DriverError(
                 f"SSH image streaming to root@{host} failed (exit {res.returncode}).\n"
                 f"Ensure SSH access to TrueNAS root is permitted, or run manually:\n"
-                f"    {self.image_stream_command(image)}"
+                f"    {self.image_stream_command(image, target_zvol=zvol)}"
             )
         log.info("Base image successfully streamed to /dev/zvol/%s", zvol)
 
@@ -699,9 +702,63 @@ class TrueNASDriver(BaseDriver):
         return False
 
     # ------------------------------------------------------------- Template Management
+    def _delete_zfs_object_non_recursive(
+        self, name: str, obj_type: str = "dataset"
+    ) -> None:
+        """Safely delete a single ZFS object (snapshot or zvol) non-recursively.
+
+        Guards against accidental deletion of the pool root or parent dataset,
+        and strictly forbids recursive (-R / recursive=True) deletion.
+        """
+        cfg = self.cfg
+        pool_root = cfg.pool.strip("/")
+        parent_dataset = f"{cfg.pool}/{cfg.dataset}".strip("/")
+        normalized = name.strip("/")
+
+        if normalized in (pool_root, parent_dataset):
+            raise DriverError(
+                f"SAFETY VIOLATION: Refusing to delete protected ZFS path '{normalized}'!"
+            )
+
+        if obj_type == "snapshot" or "@" in normalized:
+            self._call("zfs.snapshot.delete", [normalized])
+            if self._dataset_exists(normalized):
+                raise DriverError(
+                    f"Snapshot deletion failed: '{normalized}' still exists after deletion call."
+                )
+        else:
+            self._call("pool.dataset.delete", [normalized, {"recursive": False}])
+            if self._dataset_exists(normalized):
+                raise DriverError(
+                    f"Zvol deletion failed: '{normalized}' still exists after deletion call."
+                )
+
     def list_templates(self) -> list[dict[str, Any]]:
-        """List available VM templates on TrueNAS."""
-        return []
+        """List available VM golden templates on TrueNAS."""
+        cfg = self.cfg
+        dataset = f"{cfg.pool}/{cfg.dataset}"
+        templates: list[dict[str, Any]] = []
+        try:
+            snaps = self._call(
+                "zfs.snapshot.query",
+                [[["name", "^", f"{dataset}/"], ["name", "$", "@golden"]]],
+            )
+            for s in snaps if isinstance(snaps, list) else []:
+                snap_id = s.get("id") or s.get("name", "")
+                zvol_part = snap_id.split("@", 1)[0]
+                base_name = zvol_part.rsplit("/", 1)[-1].removesuffix("-disk")
+                templates.append(
+                    {
+                        "name": base_name,
+                        "uuid": snap_id,
+                        "is_golden": True,
+                        "vcpus": cfg.vcpus,
+                        "memory_mb": cfg.memory_mb,
+                    }
+                )
+        except (DriverError, ConnectionError, OSError) as exc:
+            log.debug("List templates query skipped: %s", exc)
+        return templates
 
     def create_template(
         self, template_name: str, image: Path, sr_name: str = ""
@@ -733,12 +790,21 @@ class TrueNASDriver(BaseDriver):
             zvol,
             zvol,
         )
-        self.stream_image(image)
+        self.stream_image(image, target_zvol=zvol)
+        snap_name = f"{zvol}@golden"
         try:
             self._call("zfs.snapshot.create", [{"dataset": zvol, "name": "golden"}])
-            log.info("Created golden snapshot %s@golden", zvol)
+            log.info("Created golden snapshot %s", snap_name)
         except (DriverError, ConnectionError, OSError) as exc:
-            log.debug("Snapshot creation error: %s", exc)
+            raise DriverError(
+                f"Failed to create golden snapshot '{snap_name}' on TrueNAS: {exc}"
+            ) from exc
+
+        if not self._dataset_exists(snap_name):
+            raise DriverError(
+                f"Golden snapshot verification failed: '{snap_name}' was not created."
+            )
+
         return {"name": template_name, "state": "template", "zvol": zvol}
 
     def destroy_template(self, template_name: str) -> bool:
@@ -748,30 +814,87 @@ class TrueNASDriver(BaseDriver):
         zvol = f"{dataset}/{template_name}-disk"
         snap_name = f"{zvol}@golden"
 
-        # Check for dependent clones to prevent destroying active VMs
+        # Fail-closed check if zvol or snapshot exists
         try:
-            snaps = self._call("zfs.snapshot.query", [[["id", "=", snap_name]]])
-            if snaps and isinstance(snaps, list) and snaps[0].get("clones"):
-                clones = snaps[0]["clones"]
-                raise DriverError(
-                    f"EXTREME DANGER: Cannot destroy TrueNAS golden template '{template_name}'!\n"
-                    f"The template snapshot '{snap_name}' has {len(clones)} active child clone(s):\n"
-                    f"  - " + "\n  - ".join(clones) + "\n\n"
-                    "Destroying this template would corrupt or destroy active virtual machines.\n"
-                    "You must delete the dependent child VMs first."
-                )
+            snap_exists = bool(
+                self._call("zfs.snapshot.query", [[["id", "=", snap_name]]])
+            )
+            zvol_exists = bool(self._call("pool.dataset.query", [[["id", "=", zvol]]]))
         except DriverError:
             raise
-        except (ConnectionError, OSError) as exc:
-            log.debug("Clone query skipped: %s", exc)
+        except Exception as exc:
+            raise DriverError(
+                f"Fail-closed: Unable to query TrueNAS template existence for '{template_name}': {exc}"
+            ) from exc
 
-        try:
-            if self._dataset_exists(snap_name):
-                self._call("zfs.snapshot.delete", [snap_name])
-            if self._dataset_exists(zvol):
-                self._call("pool.dataset.delete", [zvol])
-            log.info("Destroyed golden template zvol %s", zvol)
-            return True
-        except (DriverError, ConnectionError, OSError) as exc:
-            log.warning("Failed to destroy template zvol %s: %s", zvol, exc)
+        if not snap_exists and not zvol_exists:
+            log.info("Golden template '%s' already absent on TrueNAS", template_name)
             return False
+
+        # Fail-closed clone dependency checks
+        blocking_children: set[str] = set()
+
+        # 1. Query zfs.snapshot.query for any snapshot matching this template zvol
+        try:
+            snaps = self._call("zfs.snapshot.query", [[["name", "^", f"{zvol}@"]]])
+            if snaps is None or not isinstance(snaps, list):
+                raise DriverError(
+                    f"Failed to query ZFS snapshot dependencies for template '{template_name}': invalid response {snaps}"
+                )
+            for s in snaps:
+                for c in s.get("clones", []) or []:
+                    blocking_children.add(str(c))
+        except DriverError:
+            raise
+        except Exception as exc:
+            raise DriverError(
+                f"Fail-closed: Unable to verify ZFS snapshot dependencies for template '{template_name}': {exc}"
+            ) from exc
+
+        # 2. Query pool.dataset.query to catch any dataset whose origin references this snapshot or zvol
+        try:
+            pool_datasets = self._call(
+                "pool.dataset.query",
+                [[["name", "^", f"{cfg.pool}/"]]],
+            )
+            if pool_datasets is None or not isinstance(pool_datasets, list):
+                raise DriverError(
+                    f"Failed to query pool datasets for origin dependencies on template '{template_name}': invalid response {pool_datasets}"
+                )
+            for d in pool_datasets:
+                origin = d.get("origin")
+                if isinstance(origin, dict):
+                    origin = origin.get("value")
+                if origin and (
+                    origin == snap_name
+                    or str(origin).startswith(f"{zvol}@")
+                    or str(origin).startswith(zvol)
+                ):
+                    blocking_children.add(d["name"])
+        except DriverError:
+            raise
+        except Exception as exc:
+            raise DriverError(
+                f"Fail-closed: Unable to verify dataset origin dependencies for template '{template_name}': {exc}"
+            ) from exc
+
+        if blocking_children:
+            sorted_children = sorted(blocking_children)
+            raise DriverError(
+                f"EXTREME DANGER: Cannot destroy TrueNAS golden template '{template_name}'!\n"
+                f"The template snapshot '{snap_name}' has {len(sorted_children)} active child clone(s):\n"
+                f"  - " + "\n  - ".join(sorted_children) + "\n\n"
+                "Destroying this template would corrupt or destroy active virtual machines.\n"
+                "You must delete the dependent child VMs first."
+            )
+
+        # Non-recursive teardown: delete snapshot first, verify, then delete zvol
+        if self._dataset_exists(snap_name):
+            self._delete_zfs_object_non_recursive(snap_name, obj_type="snapshot")
+            log.info("Destroyed golden snapshot %s", snap_name)
+
+        if self._dataset_exists(zvol):
+            self._delete_zfs_object_non_recursive(zvol, obj_type="volume")
+            log.info("Destroyed golden template zvol %s", zvol)
+
+        return True

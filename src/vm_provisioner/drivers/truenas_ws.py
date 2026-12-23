@@ -63,9 +63,14 @@ class TrueNASWSClient:
 
         # RFC 6455 HTTP Upgrade request
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_header = (
+            f"{host}:{port}"
+            if (use_ssl and port != 443) or (not use_ssl and port != 80)
+            else host
+        )
         upgrade_req = (
             f"GET /websocket HTTP/1.1\r\n"
-            f"Host: {host}\r\n"
+            f"Host: {host_header}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -115,6 +120,8 @@ class TrueNASWSClient:
         )
 
     def _read_exact(self, n: int) -> bytes:
+        if not self.sock:
+            raise DriverError("WebSocket is not connected")
         while len(self._buf) < n:
             chunk = self.sock.recv(4096)
             if not chunk:
@@ -126,6 +133,8 @@ class TrueNASWSClient:
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
         """Construct and send an RFC 6455 client frame with random 4-byte mask."""
+        if not self.sock:
+            raise DriverError("WebSocket is not connected")
         mask = os.urandom(4)
         length = len(payload)
         if length <= 125:
@@ -138,10 +147,14 @@ class TrueNASWSClient:
         self.sock.sendall(hdr + mask + masked)
 
     def _recv_msg(self) -> dict:
-        """Receive and unpack the next WebSocket message."""
+        """Receive and unpack the next WebSocket message, reassembling fragmented frames."""
+        msg_payload = bytearray()
+        msg_opcode: int | None = None
+
         while True:
             hdr_bytes = self._read_exact(2)
             b1, b2 = struct.unpack("!BB", hdr_bytes)
+            fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             length = b2 & 0x7F
             if length == 126:
@@ -157,8 +170,23 @@ class TrueNASWSClient:
             elif opcode == 0x09:  # Ping frame -> respond with Pong (0x0A)
                 self._send_frame(0x0A, payload)
                 continue
-            elif opcode in (0x01, 0x02):  # Text or Binary
-                return json.loads(payload.decode("utf-8"))
+            elif opcode == 0x0A:  # Pong frame -> ignore
+                continue
+            elif opcode in (0x01, 0x02):  # Start of text or binary message
+                msg_opcode = opcode
+                msg_payload.extend(payload)
+                if fin:
+                    return json.loads(msg_payload.decode("utf-8"))
+            elif opcode == 0x00:  # Continuation frame
+                if msg_opcode is None:
+                    raise DriverError(
+                        "Unexpected WebSocket continuation frame (0x00) without initial frame"
+                    )
+                msg_payload.extend(payload)
+                if fin:
+                    return json.loads(msg_payload.decode("utf-8"))
+            else:
+                raise DriverError(f"Unsupported WebSocket opcode: 0x{opcode:02x}")
 
     def call(self, method: str, params: list | None = None) -> object:
         """Call a TrueNAS RPC method over WebSocket and return the result."""

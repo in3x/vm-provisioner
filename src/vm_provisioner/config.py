@@ -8,7 +8,10 @@ by conf/vm-provisioner.conf.
 
 from __future__ import annotations
 
-import tomllib
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:
+    tomllib = None
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -172,8 +175,13 @@ class LocalUser:
     gid: int
     sudo: bool = False
     shell: str = "/bin/bash"
+    homedir: str = ""
     ssh_authorized_keys: list[str] = field(default_factory=list)
     groups: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.homedir:
+            self.homedir = f"/home/{self.username}"
 
 
 @dataclass
@@ -330,6 +338,12 @@ def load_site_config(
                 gid=int(lu_raw.get("gid", 0)),
                 sudo=bool(lu_raw.get("sudo", False)),
                 shell=str(lu_raw.get("shell", "/bin/bash")),
+                homedir=str(
+                    lu_raw.get(
+                        "homedir",
+                        f"/home/{lu_raw.get('username', '')}",
+                    )
+                ),
                 ssh_authorized_keys=[
                     str(k) for k in lu_raw.get("ssh_authorized_keys", [])
                 ],

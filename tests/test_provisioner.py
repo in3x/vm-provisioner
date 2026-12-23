@@ -283,9 +283,43 @@ class TestCloudInitRendering(unittest.TestCase):
         ud = files["user-data"]
         self.assertIn("[192.168.1.10:/tank/data, /mnt/data, nfs4, ro,defaults]", ud)
         self.assertIn(
-            "[192.168.1.10:/tank/scratch, /mnt/scratch, nfs, defaults,_netdev]",
-            ud,
+            "[192.168.1.10:/tank/scratch, /mnt/scratch, nfs, defaults,_netdev]", ud
         )
+
+    def test_safe_substitute_preserves_literal_braces_and_shell_syntax(self):
+        from vm_provisioner.cloud_init import render_user_data
+
+        custom_tpl = (
+            "#cloud-config\nhostname: {hostname}\n"
+            "runcmd:\n"
+            "  - echo '${VAR}' > /tmp/test\n"
+            "  - awk '{print $1}' /etc/hosts\n"
+            '  - echo \'{"key": "val"}\' > /tmp/json\n'
+            "{packages_block}\n"
+            "{write_files_block}\n"
+        )
+        rendered = render_user_data(self.cfg, custom_tpl)
+        self.assertIn("hostname: test-vm", rendered)
+        self.assertIn("echo '${VAR}' > /tmp/test", rendered)
+        self.assertIn("awk '{print $1}' /etc/hosts", rendered)
+        self.assertIn('echo \'{"key": "val"}\' > /tmp/json', rendered)
+
+    def test_diceware_avoids_duplicate_write_files_header(self):
+        from vm_provisioner.cloud_init import render_user_data
+
+        self.cfg.default_password = "diceware"
+        custom_tpl = (
+            "#cloud-config\nhostname: {hostname}\n"
+            "write_files:\n"
+            "  - path: /etc/custom\n"
+            "    content: custom\n"
+            "{write_files_block}\n"
+        )
+        rendered = render_user_data(self.cfg, custom_tpl)
+        # Should only have one top-level write_files: header
+        self.assertEqual(rendered.count("write_files:"), 1)
+        self.assertIn("/usr/local/share/dict/eff-words.txt", rendered)
+        self.assertIn("/etc/custom", rendered)
 
     def test_meta_data(self):
         files = render_all(self.cfg)
@@ -730,28 +764,95 @@ class TestDrivers(unittest.TestCase):
 
     def test_truenas_template_create_and_destroy_with_clone_safety(self):
         d = TrueNASDriver(self.cfg)
+        existing_objects = {
+            "tank/vms/tn-golden-disk",
+            "tank/vms/tn-golden-disk@golden",
+        }
+        active_clones: list[str] = []
+        delete_calls: list[tuple[str, list]] = []
+
+        def mock_rpc(method, params=None):
+            params = params or []
+            if method == "zfs.snapshot.query":
+                if "tank/vms/tn-golden-disk@golden" in existing_objects:
+                    return [
+                        {
+                            "id": "tank/vms/tn-golden-disk@golden",
+                            "name": "tank/vms/tn-golden-disk@golden",
+                            "clones": list(active_clones),
+                        }
+                    ]
+                return []
+            elif method == "pool.dataset.query":
+                if params and params[0] and params[0][0][0] == "id":
+                    target = params[0][0][2]
+                    if target in existing_objects:
+                        return [{"id": target, "name": target}]
+                    return []
+                # origin queries
+                return []
+            elif method in ("zfs.snapshot.delete", "pool.dataset.delete"):
+                delete_calls.append((method, params))
+                target = params[0]
+                existing_objects.discard(target)
+                return True
+            elif method == "zfs.snapshot.create":
+                target = f"{params[0]['dataset']}@{params[0]['name']}"
+                existing_objects.add(target)
+                return True
+            elif method == "pool.dataset.create":
+                existing_objects.add(params[0]["name"])
+                return True
+            return []
+
         with (
-            mock.patch.object(d, "_call") as mock_call,
-            mock.patch.object(d, "_dataset_exists", return_value=True),
-            mock.patch.object(d, "stream_image"),
+            mock.patch.object(d, "_call", side_effect=mock_rpc),
+            mock.patch.object(d, "stream_image") as mock_stream,
         ):
-            mock_call.return_value = []
             dummy_img = self.tmp / "dummy.raw"
             dummy_img.write_bytes(b"DATA")
 
             # 1. Test create template
             res = d.create_template("tn-golden", dummy_img)
             self.assertEqual(res["state"], "template")
+            self.assertEqual(res["zvol"], "tank/vms/tn-golden-disk")
+            mock_stream.assert_called_once_with(
+                dummy_img, target_zvol="tank/vms/tn-golden-disk"
+            )
 
             # 2. Test destroy template blocked when active clones exist (Extreme Danger guardrail)
-            mock_call.return_value = [{"clones": ["tank/vms/child-vm-1-disk"]}]
-            with self.assertRaises(DriverError):
+            active_clones = ["tank/vms/child-vm-1-disk"]
+            delete_calls.clear()
+            with self.assertRaises(DriverError) as ctx:
                 d.destroy_template("tn-golden")
+            self.assertIn("EXTREME DANGER", str(ctx.exception))
+            self.assertIn("tank/vms/child-vm-1-disk", str(ctx.exception))
+            self.assertEqual(len(delete_calls), 0)  # Zero delete calls permitted
 
-            # 3. Test destroy template succeeds when no clones exist
-            mock_call.return_value = [{"clones": []}]
+            # 3. Test fail-closed on ConnectionError or DriverError during dependency check
+            delete_calls.clear()
+            active_clones.clear()
+            with mock.patch.object(
+                d, "_call", side_effect=ConnectionError("RPC timeout")
+            ):
+                with self.assertRaises(DriverError) as ctx_err:
+                    d.destroy_template("tn-golden")
+                self.assertIn("Fail-closed", str(ctx_err.exception))
+            self.assertEqual(len(delete_calls), 0)
+
+            # 4. Test destroy template succeeds when no clones exist
+            delete_calls.clear()
+            active_clones = []
             ok = d.destroy_template("tn-golden")
             self.assertTrue(ok)
+            self.assertEqual(len(delete_calls), 2)
+            self.assertEqual(delete_calls[0][0], "zfs.snapshot.delete")
+            self.assertEqual(delete_calls[0][1], ["tank/vms/tn-golden-disk@golden"])
+            self.assertEqual(delete_calls[1][0], "pool.dataset.delete")
+            self.assertEqual(
+                delete_calls[1][1],
+                ["tank/vms/tn-golden-disk", {"recursive": False}],
+            )
 
     def test_unknown_driver(self):
         cfg_dir = make_site_dir(self.tmp, "weird", driver="xcpng")

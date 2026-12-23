@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from .config import SiteConfig, normalize_mount
 
@@ -64,6 +65,21 @@ def _yaml_list(items: list[str], indent: int) -> str:
     return "\n".join(f"{pad}- {item}" for item in items)
 
 
+def _safe_substitute(template: str, **kwargs: Any) -> str:
+    """Safely replace {key} placeholders without failing on literal braces or shell syntax.
+
+    Only replaces tokens matching exact keys provided in kwargs. Unrecognized
+    braces (like ${VAR}, JSON objects, or awk scripts) are left untouched.
+    """
+    import re
+
+    if not kwargs:
+        return template
+    escaped_keys = "|".join(re.escape(k) for k in kwargs)
+    pattern = re.compile(rf"\{{({escaped_keys})\}}")
+    return pattern.sub(lambda m: str(kwargs[m.group(1)]), template)
+
+
 def render_network_config(cfg: SiteConfig, template: str) -> str:
     if cfg.net_mode == "static":
         ip_addr = cfg.ip
@@ -99,7 +115,8 @@ def render_network_config(cfg: SiteConfig, template: str) -> str:
                 else ""
             )
         ).rstrip()
-    return template.format(
+    return _safe_substitute(
+        template,
         mac_address=cfg.mac_address,
         mode=cfg.net_mode,
         ip=cfg.ip,
@@ -168,6 +185,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
             user_entries.append(f"  - name: {u.username}")
             user_entries.append(f"    uid: {u.uid}")
             user_entries.append(f"    gid: {u.gid}")
+            user_entries.append(f"    homedir: {u.homedir}")
             if u.sudo:
                 user_entries.append("    sudo: ALL=(ALL) NOPASSWD:ALL")
             user_entries.append(f"    shell: {u.shell}")
@@ -201,7 +219,14 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     if is_diceware:
         from .diceware_payload import get_diceware_write_files
 
-        write_files_block = get_diceware_write_files(bg.username)
+        # Check if template already defines a top-level write_files: section
+        has_existing_write_files = any(
+            line.strip().startswith("write_files:")
+            for line in template.replace("{write_files_block}", "").splitlines()
+        )
+        write_files_block = get_diceware_write_files(
+            bg.username, include_header=not has_existing_write_files
+        )
         chpasswd_block = "# chpasswd: dynamic Diceware password generated on first boot"
         password_cmds = [
             "  - /usr/local/bin/setup-first-boot-creds.sh",
@@ -272,7 +297,8 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     )
     output_block = "output: {all: '| tee -a /dev/console'}" if console_log else ""
 
-    return template.format(
+    return _safe_substitute(
+        template,
         hostname=cfg.hostname,
         output_block=output_block,
         disable_root=disable_root_val,
@@ -298,7 +324,7 @@ def render_meta_data(
     cfg: SiteConfig, template: str, instance_id: str | None = None
 ) -> str:
     inst_id = instance_id or cfg.instance_id
-    return template.format(instance_id=inst_id, hostname=cfg.hostname)
+    return _safe_substitute(template, instance_id=inst_id, hostname=cfg.hostname)
 
 
 def load_template_text(
@@ -395,11 +421,19 @@ def build_cidata_iso(
     fresh_instance_id = f"{cfg.instance_id}-{uuid.uuid4().hex[:6]}"
     files = render_all(cfg, template_dir, instance_id=fresh_instance_id)
     output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        output.parent.chmod(0o700)
+    except OSError:
+        pass
 
     if keep_rendered or getattr(cfg, "keep_cidata", False):
         for name, content in files.items():
             dest = output.parent / name
             dest.write_text(content, encoding="utf-8")
+            try:
+                dest.chmod(0o600)
+            except OSError:
+                pass
         log.info("Saved rendered cloud-init debug manifests to %s", output.parent)
 
     tool = _find_iso_tool()
@@ -435,6 +469,10 @@ def build_cidata_iso(
         subprocess.run(cmd, check=True, capture_output=True, text=True)
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError(f"cidata.iso build produced no output at {output}")
+    try:
+        output.chmod(0o600)
+    except OSError:
+        pass
     log.info(
         "Built %s (%d bytes, sha256=%s)",
         output,

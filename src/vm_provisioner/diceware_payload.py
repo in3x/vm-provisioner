@@ -1224,7 +1224,9 @@ fi
 """
 
 
-def get_diceware_write_files(username: str = "admin") -> str:
+def get_diceware_write_files(
+    username: str = "admin", include_header: bool = True
+) -> str:
     user_upper = username.upper()
     setup = SETUP_SCRIPT_TPL.replace("__USER__", username).replace(
         "__USER_UPPER__", user_upper
@@ -1236,8 +1238,7 @@ def get_diceware_write_files(username: str = "admin") -> str:
     )
     ceremony_indented = "\n".join("      " + line for line in ceremony.splitlines())
 
-    return f"""write_files:
-  - path: /usr/local/share/dict/eff-words.txt
+    items = f"""  - path: /usr/local/share/dict/eff-words.txt
     encoding: b64
     permissions: "0644"
     owner: root:root
@@ -1253,3 +1254,6 @@ def get_diceware_write_files(username: str = "admin") -> str:
     owner: root:root
     content: |
 {ceremony_indented}"""
+    if include_header:
+        return f"write_files:\n{items}"
+    return items
