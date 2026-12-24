@@ -387,6 +387,44 @@ class XCPngDriver(BaseDriver):
                 )
             )
 
+        # Try direct authenticated SSH pipe to Dom0 to bypass self-signed TLS and HTTP multipart
+        host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
+        if ("cidata" in file_path.name or not replacements) and host:
+            try:
+                import subprocess
+
+                ssh_cmd = [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    f"root@{host}",
+                    f"xe vdi-import uuid={vdi_uuid} format=raw",
+                ]
+                with open(file_path, "rb") as raw_f:
+                    res = subprocess.run(
+                        ssh_cmd,
+                        stdin=raw_f,
+                        capture_output=True,
+                        timeout=60,
+                        check=False,
+                    )
+                if res.returncode == 0:
+                    log.info(
+                        "Streamed %s directly to XCP-ng Dom0 VDI %s securely over SSH",
+                        file_path.name,
+                        vdi_uuid,
+                    )
+                    return
+                log.debug(
+                    "Dom0 SSH vdi-import returned exit %d (%s); falling back to HTTP PUT",
+                    res.returncode,
+                    res.stderr.decode("utf-8", "replace"),
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                log.debug("Dom0 SSH vdi-import check error: %s; using HTTP PUT", exc)
+
         if replacements:
             log.info(
                 "Streaming %s (%d bytes) with in-flight live console patches to XCP-ng VDI %s (%s)...",
@@ -811,6 +849,75 @@ class XCPngDriver(BaseDriver):
                 except (DriverError, xmlrpc.client.Error, OSError) as exc:
                     log.warning("Failed to destroy VDI %s: %s", vdi_ref, exc)
 
+    def create_raw_vdi(
+        self, name_label: str, size_bytes: int, sr_name: str = ""
+    ) -> str:
+        """Allocate a raw disk VDI in the specified (or default) Storage Repository."""
+        with self._session() as (proxy, session):
+            target_sr = sr_name or self.cfg.sr_name.strip()
+            if target_sr:
+                srs = self._xapi_call(proxy, "SR.get_all_records", session)
+                sr_ref = None
+                for r, s in srs.items():
+                    if s.get("name_label") == target_sr:
+                        sr_ref = r
+                        break
+                if not sr_ref:
+                    raise DriverError(
+                        f"Target Storage Repository '{target_sr}' not found on XCP-ng host."
+                    )
+            else:
+                sr_ref, _ = self._find_sr(proxy, session)
+
+            vdi_rec = {
+                "name_label": name_label,
+                "name_description": f"Raw disk created by vm-provisioner for {name_label}",
+                "SR": sr_ref,
+                "virtual_size": str(size_bytes),
+                "type": "user",
+                "sharable": False,
+                "read_only": False,
+                "other_config": {},
+            }
+            vdi_ref = self._xapi_call(proxy, "VDI.create", session, vdi_rec)
+            log.info(
+                "Allocated raw VDI '%s' (%d bytes, ref: %s)",
+                name_label,
+                size_bytes,
+                vdi_ref,
+            )
+            return vdi_ref
+
+    def import_raw_disk(
+        self,
+        vdi_ref: str,
+        image_path: Path,
+        grub_timeout: int = 0,
+        console_log: bool = False,
+    ) -> None:
+        """Stream/import raw disk image data into an existing XCP-ng VDI."""
+        with self._session() as (proxy, session):
+            self._upload_vdi_data(
+                proxy,
+                session,
+                vdi_ref,
+                image_path,
+                grub_timeout=grub_timeout,
+                console_log=console_log,
+            )
+
+    def destroy_vdi(self, vdi_ref: str) -> None:
+        """Safely destroy/delete a raw disk VDI from the XCP-ng host."""
+        with self._session() as (proxy, session):
+            rec = self._xapi_call(proxy, "VDI.get_record", session, vdi_ref)
+            vbds = rec.get("VBDs", [])
+            if vbds:
+                raise DriverError(
+                    f"Cannot destroy VDI '{vdi_ref}': currently attached to {len(vbds)} VBD(s)."
+                )
+            self._xapi_call(proxy, "VDI.destroy", session, vdi_ref)
+            log.info("Destroyed VDI %s from hypervisor storage", vdi_ref)
+
     def cleanup_seed_drive(self) -> bool:
         """Hot-unplug and destroy the ephemeral NoCloud seed disk VDI once provisioned."""
         with self._session() as (proxy, session):
@@ -907,7 +1014,11 @@ class XCPngDriver(BaseDriver):
                     urllib.parse.urlparse(self.cfg.endpoint).hostname
                     or self.cfg.endpoint
                 )
-                subnet_prefix = host.rsplit(".", 1)[0] if "." in host else "192.168.21"
+                subnet_prefix = (
+                    host.rsplit(".", 1)[0]
+                    if "." in host
+                    else (self.cfg.ip.rsplit(".", 1)[0] if self.cfg.ip else "192.168.1")
+                )
                 sweep_subnet_ips(subnet_prefix)
 
                 active_macs = get_active_network_macs()
@@ -932,7 +1043,7 @@ class XCPngDriver(BaseDriver):
                             "BatchMode=yes",
                             "-o",
                             "ConnectTimeout=3",
-                            "root@192.168.21.12",
+                            f"root@{host}",
                             "ip neigh show",
                         ],
                         capture_output=True,
@@ -949,7 +1060,7 @@ class XCPngDriver(BaseDriver):
                                     target_ip = arp_ip
                                     self.cfg.ip = target_ip
                                     log.info(
-                                        "Discovered guest IP %s for MAC %s via TrueNAS neighbor cache.",
+                                        "Discovered guest IP %s for MAC %s via hypervisor neighbor cache.",
                                         target_ip,
                                         self.cfg.mac_address,
                                     )
@@ -963,7 +1074,7 @@ class XCPngDriver(BaseDriver):
                                         target_ip = arp_ip
                                         self.cfg.ip = target_ip
                                         log.info(
-                                            "Discovered guest IP %s for MAC %s via TrueNAS neighbor cache.",
+                                            "Discovered guest IP %s for MAC %s via hypervisor neighbor cache.",
                                             target_ip,
                                             self.cfg.mac_address,
                                         )
@@ -1440,3 +1551,300 @@ class XCPngDriver(BaseDriver):
                 except (DriverError, xmlrpc.client.Error, OSError) as exc:
                     log.warning("Failed to destroy VDI %s: %s", vdi_ref, exc)
             return True
+
+    def preflight(self) -> list[dict[str, str]]:
+        """Run active pre-flight readiness checks against XCP-ng / XenServer."""
+        import shutil
+
+        cfg = self.cfg
+        checks: list[dict[str, str]] = []
+
+        # 1. Workstation ISO tooling
+        iso_tool = shutil.which("xorriso") or shutil.which("genisoimage")
+        if iso_tool:
+            checks.append(
+                {
+                    "status": "PASS",
+                    "category": "Workstation Tools",
+                    "message": f"ISO builder found: {iso_tool}",
+                    "fix": "",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "status": "FAIL",
+                    "category": "Workstation Tools",
+                    "message": "Neither 'xorriso' nor 'genisoimage' found on workstation.",
+                    "fix": "Install with: sudo apt-get install -y xorriso",
+                }
+            )
+
+        # Open session to XCP-ng
+        try:
+            with self._session() as (proxy, session):
+                # 2. Hypervisor Authentication
+                checks.append(
+                    {
+                        "status": "PASS",
+                        "category": "Hypervisor Auth",
+                        "message": f"XCP-ng XML-RPC session authenticated on {cfg.endpoint}",
+                        "fix": "",
+                    }
+                )
+
+                # Query hosts
+                hosts = self._xapi_call(proxy, "host.get_all_records", session)
+                if not hosts:
+                    checks.append(
+                        {
+                            "status": "FAIL",
+                            "category": "Host Availability",
+                            "message": "No active host found in XCP-ng pool.",
+                            "fix": "Verify XCP-ng pool master is running",
+                        }
+                    )
+                    return checks
+
+                host_ref, host_rec = next(iter(hosts.items()))
+
+                # 3. Xen HVM Capabilities
+                caps = host_rec.get("capabilities", [])
+                if any("hvm" in str(c) for c in caps):
+                    checks.append(
+                        {
+                            "status": "PASS",
+                            "category": "Compute Engine",
+                            "message": "Xen HVM 64-bit hardware virtualization supported (hvm-3.0-x86_64)",
+                            "fix": "",
+                        }
+                    )
+                else:
+                    checks.append(
+                        {
+                            "status": "FAIL",
+                            "category": "Compute Engine",
+                            "message": "Host does not advertise HVM virtualization capabilities.",
+                            "fix": "Enable Intel VT-x or AMD-V in server BIOS or hypervisor CPU settings",
+                        }
+                    )
+
+                # 4. Host Operational State (Maintenance Mode)
+                if host_rec.get("enabled", True):
+                    checks.append(
+                        {
+                            "status": "PASS",
+                            "category": "Host State",
+                            "message": f"Host '{host_rec.get('name_label', 'master')}' is active (not in maintenance mode)",
+                            "fix": "",
+                        }
+                    )
+                else:
+                    checks.append(
+                        {
+                            "status": "FAIL",
+                            "category": "Host State",
+                            "message": f"Host '{host_rec.get('name_label', 'master')}' is disabled / in maintenance mode.",
+                            "fix": "Disable maintenance mode in XenCenter / XO before provisioning",
+                        }
+                    )
+
+                # 5. Host Memory Headroom
+                try:
+                    free_mem = int(
+                        self._xapi_call(
+                            proxy, "host.compute_free_memory", session, host_ref
+                        )
+                    )
+                    req_mem = cfg.memory_mb * 1024 * 1024
+                    free_gb = free_mem / (1024**3)
+                    req_gb = req_mem / (1024**3)
+                    if free_mem >= req_mem:
+                        checks.append(
+                            {
+                                "status": "PASS",
+                                "category": "Memory Headroom",
+                                "message": f"{free_gb:.1f} GB uncommitted RAM available (VM requires {req_gb:.1f} GB)",
+                                "fix": "",
+                            }
+                        )
+                    else:
+                        checks.append(
+                            {
+                                "status": "FAIL",
+                                "category": "Memory Headroom",
+                                "message": f"Insufficient host RAM: only {free_gb:.1f} GB free, but VM requires {req_gb:.1f} GB",
+                                "fix": "Free host memory or reduce vm.memory_mb in site config",
+                            }
+                        )
+                except (DriverError, xmlrpc.client.Error, OSError, ValueError) as exc:
+                    checks.append(
+                        {
+                            "status": "WARN",
+                            "category": "Memory Headroom",
+                            "message": f"Could not inspect host free memory: {exc}",
+                            "fix": "",
+                        }
+                    )
+
+                # 6. Base Template Availability
+                try:
+                    _tpl_ref, tpl_rec = self._find_template(proxy, session)
+                    checks.append(
+                        {
+                            "status": "PASS",
+                            "category": "Base Template",
+                            "message": f"Base template '{tpl_rec.get('name_label')}' verified",
+                            "fix": "",
+                        }
+                    )
+                except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                    checks.append(
+                        {
+                            "status": "FAIL",
+                            "category": "Base Template",
+                            "message": f"Base template not found: {exc}",
+                            "fix": "Ensure 'Other install media' template exists on XCP-ng",
+                        }
+                    )
+
+                # 7. VM Name Uniqueness
+                st = self.status()
+                if st.get("state") == "absent":
+                    checks.append(
+                        {
+                            "status": "PASS",
+                            "category": "VM Name Safety",
+                            "message": f"VM '{cfg.vm_name}' does not exist on hypervisor (name is free)",
+                            "fix": "",
+                        }
+                    )
+                else:
+                    checks.append(
+                        {
+                            "status": "FAIL",
+                            "category": "VM Name Safety",
+                            "message": f"VM '{cfg.vm_name}' already exists on hypervisor (ref: {st.get('id')}, state: {st.get('state')})",
+                            "fix": f"Run 'vm-provisioner destroy {cfg.site}' or choose a different vm.name",
+                        }
+                    )
+
+                # 8. Storage Repository (SR) Readiness
+                try:
+                    _sr_ref, sr_rec = self._find_sr(proxy, session)
+                    sr_name = sr_rec.get("name_label", "SR")
+                    p_size = int(sr_rec.get("physical_size", 0))
+                    p_util = int(sr_rec.get("physical_utilisation", 0))
+                    free_sr = p_size - p_util
+                    free_sr_gb = free_sr / (1024**3)
+                    req_sr_gb = cfg.disk_gb
+                    if free_sr >= req_sr_gb * 1024**3:
+                        checks.append(
+                            {
+                                "status": "PASS",
+                                "category": "Storage Repository",
+                                "message": f"SR '{sr_name}' is attached ({free_sr_gb:.1f} GB free, requires {req_sr_gb} GB)",
+                                "fix": "",
+                            }
+                        )
+                    else:
+                        checks.append(
+                            {
+                                "status": "WARN",
+                                "category": "Storage Repository",
+                                "message": f"SR '{sr_name}' has low storage headroom ({free_sr_gb:.1f} GB free vs {req_sr_gb} GB requested)",
+                                "fix": "Free space on Storage Repository before provisioning",
+                            }
+                        )
+                except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                    checks.append(
+                        {
+                            "status": "FAIL",
+                            "category": "Storage Repository",
+                            "message": f"Storage Repository lookup failed: {exc}",
+                            "fix": f"Ensure SR '{cfg.sr_name}' exists and is currently attached",
+                        }
+                    )
+
+                # 9. Golden Template Status
+                if getattr(cfg, "template", ""):
+                    vms = self._xapi_call(proxy, "VM.get_all_records", session)
+                    found_tpl = False
+                    for v in vms.values():
+                        if (
+                            v.get("is_a_template")
+                            and v.get("name_label") == cfg.template
+                        ):
+                            found_tpl = True
+                            break
+                    if found_tpl:
+                        checks.append(
+                            {
+                                "status": "PASS",
+                                "category": "Golden Template",
+                                "message": f"Golden template '{cfg.template}' verified on Dom0 (fast-clone ready)",
+                                "fix": "",
+                            }
+                        )
+                    else:
+                        checks.append(
+                            {
+                                "status": "WARN",
+                                "category": "Golden Template",
+                                "message": f"Golden template '{cfg.template}' not found on XCP-ng.",
+                                "fix": f"Run 'vm-provisioner create-template {cfg.site} --name {cfg.template}' to ingest template once",
+                            }
+                        )
+
+                # 10. Network & Physical Uplink
+                try:
+                    _net_ref, net_rec = self._find_network(proxy, session)
+                    checks.append(
+                        {
+                            "status": "PASS",
+                            "category": "Network Uplink",
+                            "message": f"Virtual NIC bound to XCP-ng network: {net_rec.get('name_label')}",
+                            "fix": "",
+                        }
+                    )
+                except (DriverError, xmlrpc.client.Error, OSError) as exc:
+                    checks.append(
+                        {
+                            "status": "FAIL",
+                            "category": "Network Uplink",
+                            "message": f"Target network not found on XCP-ng: {exc}",
+                            "fix": "Verify hypervisor network exists in XenCenter/XO",
+                        }
+                    )
+
+                # 11. MAC Address Safety
+                in_use = self.check_mac_in_use(cfg.mac_address)
+                if not in_use:
+                    checks.append(
+                        {
+                            "status": "PASS",
+                            "category": "MAC Address Safety",
+                            "message": f"MAC address {cfg.mac_address} is unique across all pool VIFs",
+                            "fix": "",
+                        }
+                    )
+                else:
+                    checks.append(
+                        {
+                            "status": "FAIL",
+                            "category": "MAC Address Safety",
+                            "message": f"MAC address {cfg.mac_address} is already assigned to VM '{in_use}'",
+                            "fix": "Run 'vm-provisioner generate-mac' to pick a unique MAC",
+                        }
+                    )
+        except (DriverError, xmlrpc.client.Error, OSError) as exc:
+            checks.append(
+                {
+                    "status": "FAIL",
+                    "category": "Hypervisor Auth",
+                    "message": f"Cannot connect/authenticate to XCP-ng: {exc}",
+                    "fix": f"Verify endpoint '{cfg.endpoint}' and credentials in site-conf/{cfg.site}/secrets.toml",
+                }
+            )
+
+        return checks

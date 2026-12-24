@@ -128,11 +128,21 @@ vm-provisioner render-iso just-in-thyme --render-only
 Follow this step-by-step cycle to provision, verify, inspect, and iterate on your XCP-ng VM:
 
 ```text
-[1. Validate] ──► [2. Create & Boot] ──► [3. Verify & Access] ──► [4. Ephemeral Destroy]
-                          │                                                 │
-                          ├─ Optional: --keep-cidata                        │ (Clean Slate)
-                          ├─ Optional: --grub-timeout 5                     ▼
-                          └─ Optional: --console-log                [5. Full Scrub]
+[0. Pre-Flight] ──► [1. Create & Boot] ──► [2. Verify & Access] ──► [3. Ephemeral Destroy]
+                            │                                                 │
+                            ├─ Optional: --keep-cidata                        │ (Clean Slate)
+                            ├─ Optional: --grub-timeout 5                     ▼
+                            └─ Optional: --console-log                [4. Full Scrub]
+```
+
+### Step 0: Pre-Flight Validation (Local & Remote)
+Before modifying hypervisor storage, validate configuration syntax and actively probe Dom0:
+```bash
+# 1. Validate local configuration syntax and secrets permissions
+vm-provisioner validate-site just-in-thyme
+
+# 2. Actively probe XCP-ng host (Xen HVM flags, host memory headroom, SR capacity, base template)
+vm-provisioner preflight just-in-thyme
 ```
 
 ### Step 1: Provision and Boot

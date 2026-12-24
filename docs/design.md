@@ -205,4 +205,57 @@ Base cloud images (e.g. Debian 12 `genericcloud.raw`) are managed through `src/v
 2. **Cache Hit Check**: If the target file exists, its SHA256 checksum is computed. If it matches `image.sha256` in the site profile, the local file is returned immediately.
 3. **Download**: If missing or corrupted, the image is downloaded to a temporary `.part` file using Python standard library `urllib.request`.
 4. **Verification**: The SHA256 digest is verified before replacing the final destination. A checksum mismatch immediately aborts provisioning and deletes the partial artifact.
-5. **Streaming**: The verified raw image is streamed bit-for-bit into the target TrueNAS zvol via SSH `dd`.
+---
+
+## 7. Cloud-Init Schema Compliance & Safe Template Substitution
+
+To ensure rendered configurations pass strict distribution schema checks (`cloud-init schema --system`):
+
+1. **Modern Structured Passwords (`chpasswd.users`)**:
+   - Cloud-Init $\ge 22.2$ deprecated legacy multiline `list: |` and list-of-strings `list: [...]` formats.
+   - `vm-provisioner` renders modern, structured dictionary lists:
+     ```yaml
+     chpasswd:
+       expire: false
+       users:
+         - name: root
+           password: <password>
+           type: text
+         - name: admin
+           password: <password>
+           type: text
+     ```
+2. **Schema-Compliant Group Mapping**:
+   - Cloud-Init enforces `additionalProperties: false` on user definitions and rejects `gid`.
+   - `vm-provisioner` relies on standard `useradd` conventions (omitting `gid` so a primary group matching the username is generated automatically) and supplies secondary groups via `groups: [sudo, systemd-journal, adm]`.
+3. **Safe Placeholder Substitution (`_safe_substitute`)**:
+   - Replaces brittle Python `str.format()` calls with regex-anchored token replacement matching known configuration keys.
+   - Shell variables (`${VAR}`), awk commands (`awk '{print $1}'`), and JSON objects in custom site templates are preserved without triggering `KeyError` or `ValueError`.
+
+---
+
+## 8. Automated Completion Banner & Instant Getty Refresh
+
+To eliminate visual stalls during the package installation stage and provide immediate visual confirmation of readiness:
+
+1. **Dynamic IP Resolution & Banner Assembly**:
+   At the end of `runcmd` (executed in `cloud-final.service`), the guest runs:
+   ```bash
+   IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+   ```
+2. **Multi-Target Broadcast**:
+   - Injects the readiness banner into `/etc/issue` and `/etc/issue.net` (displayed above the console login prompt).
+   - Injects into `/etc/motd` (displayed upon SSH login).
+   - Pipes directly to `/dev/console` and `/dev/tty1`.
+3. **Immediate Terminal Refresh**:
+   Executes `systemctl restart getty@tty1 serial-getty@ttyS0 getty@hvc0 2>/dev/null || true` to immediately refresh the console screen with the active login prompt and readiness notice.
+
+---
+
+## 9. Active Pre-Flight Host Verification Engine (`BaseDriver.preflight`)
+
+`vm-provisioner preflight` executes an automated test battery before any storage is modified:
+- **Compute**: Verifies Xen 64-bit HVM flags or Linux KVM kernel modules.
+- **Resources**: Verifies uncommitted host RAM $\ge$ `cfg.memory_mb`.
+- **Storage**: Verifies pool status is `ONLINE`, dataset exists and `readonly` is `off`.
+- **Networking**: Verifies bridge status is `LINK_STATE_UP` and checks for duplicate MACs across all existing hypervisor VM devices.

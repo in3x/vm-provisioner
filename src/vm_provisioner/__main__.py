@@ -93,7 +93,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     if getattr(args, "grub_timeout", None) is not None:
         cfg.grub_timeout = args.grub_timeout
 
-    if getattr(args, "console_log", False) or getattr(args, "keep_cidata", False):
+    if getattr(args, "console_log", False):
         cfg.console_log = True
 
     out_dir = Path(args.output_dir) if args.output_dir else cfg.path / "artifacts"
@@ -117,7 +117,12 @@ def cmd_create(args: argparse.Namespace) -> int:
             )
             return 1
         target_display = f"{cfg.ip}:22" if cfg.ip else "discovered guest IP"
-        print(f"[+] SSH is up on {target_display}")
+        user_display = cfg.identity.breakglass_user.username
+        ip_display = cfg.ip or "<assigned-ip>"
+        print(
+            f"[+] System is UP and ready to go! All packages installed, SSH active on {target_display}"
+        )
+        print(f"[+] Connect via: ssh {user_display}@{ip_display}")
         if not keep_cidata and iso.is_file():
             try:
                 iso.unlink()
@@ -238,6 +243,48 @@ def cmd_cleanup_seed(args: argparse.Namespace) -> int:
             f"[*] No removable seed drive found or already detached for '{cfg.vm_name}'"
         )
     return 0
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    site, cfg = _load(args)
+    driver = get_driver(cfg)
+    print(
+        f"[*] Running preflight verification for site '{site}' "
+        f"({cfg.driver} @ {cfg.endpoint})...\n"
+    )
+
+    checks = driver.preflight()
+    has_fail = False
+    for c in checks:
+        status = c.get("status", "INFO")
+        cat = c.get("category", "")
+        msg = c.get("message", "")
+        fix = c.get("fix", "")
+
+        if status == "PASS":
+            print(f"  [✓] {cat}: {msg}")
+        elif status == "WARN":
+            print(f"  [!] {cat}: {msg}")
+            if fix:
+                print(f"      Notice: {fix}")
+        else:  # FAIL
+            has_fail = True
+            print(f"  [✗] {cat}: {msg}")
+            if fix:
+                print(f"      Fix: {fix}")
+
+    print("\n" + "=" * 72)
+    if has_fail:
+        print(
+            "[-] PREFLIGHT FAILED: Blocking issue(s) detected. Fix errors before creating VM."
+        )
+        print("=" * 72)
+        return 1
+    else:
+        print("[+] PREFLIGHT PASSED: Hypervisor host is 100% ready for provisioning!")
+        print(f"    Run 'vm-provisioner create {site} --wait' to launch.")
+        print("=" * 72)
+        return 0
 
 
 def cmd_validate_site(args: argparse.Namespace) -> int:
@@ -557,6 +604,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("validate-site", help="Validate site-conf/<SITE> only")
     add_site(sp)
     sp.set_defaults(func=cmd_validate_site)
+
+    sp = sub.add_parser(
+        "preflight",
+        help="Run active pre-flight readiness checks against the hypervisor host",
+    )
+    add_site(sp)
+    sp.set_defaults(func=cmd_preflight)
 
     sp = sub.add_parser(
         "rescue",

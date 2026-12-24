@@ -92,3 +92,11 @@ class BaseDriver(abc.ABC):
     def list_templates(self) -> list[dict[str, Any]]:
         """List available VM templates on the hypervisor."""
         return []
+
+    def preflight(self) -> list[dict[str, str]]:
+        """Run active pre-flight readiness checks against the hypervisor.
+
+        Returns a list of check dicts:
+        {"status": "PASS" | "WARN" | "FAIL", "category": str, "message": str, "fix": str}
+        """
+        return []

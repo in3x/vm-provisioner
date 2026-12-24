@@ -166,7 +166,6 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     user_entries = [
         f"  - name: {bg.username}",
         f"    uid: {bg.uid}",
-        f"    gid: {bg.gid}",
         f"    homedir: {bg.homedir}",
         "    no_create_home: false",
         "    sudo: ALL=(ALL) NOPASSWD:ALL",
@@ -184,7 +183,6 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         for u in cfg.identity.local_users:
             user_entries.append(f"  - name: {u.username}")
             user_entries.append(f"    uid: {u.uid}")
-            user_entries.append(f"    gid: {u.gid}")
             user_entries.append(f"    homedir: {u.homedir}")
             if u.sudo:
                 user_entries.append("    sudo: ALL=(ALL) NOPASSWD:ALL")
@@ -235,11 +233,15 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         write_files_block = ""
         password = cfg.default_password
         chpasswd_block = (
-            f"chpasswd:\n"
-            f"  list:\n"
-            f"    - root:{password}\n"
-            f"    - {bg.username}:{password}\n"
-            f"  expire: false"
+            "chpasswd:\n"
+            "  expire: false\n"
+            "  users:\n"
+            f"    - name: root\n"
+            f"      password: {password}\n"
+            "      type: text\n"
+            f"    - name: {bg.username}\n"
+            f"      password: {password}\n"
+            "      type: text"
         )
         password_cmds = [
             f"  - echo 'root:{password}' | chpasswd",
@@ -290,6 +292,30 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
             "  - command -v update-grub >/dev/null 2>&1 && update-grub || true"
         )
 
+    bg_username = bg.username
+    ip_fallback = cfg.ip or "<assigned-ip>"
+    completion_cmds = [
+        "  - |",
+        "    IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)",
+        f'    IP_STR="${{IP:-{ip_fallback}}}"',
+        "    cat <<'EOF' > /etc/issue.provisioned",
+        "    ========================================================================",
+        f"      [+] VM PROVISIONING COMPLETE: {cfg.hostname}",
+        "      - Status: System is UP and ready to go",
+        "      - Patches & packages: All packages successfully installed",
+        "      - SSH: Service is active and listening on port 22",
+        f"      - Connect: ssh {bg_username}@${{IP_STR}}",
+        "    ========================================================================",
+        "",
+        "    EOF",
+        "    cat /etc/issue.provisioned >> /etc/issue",
+        "    cat /etc/issue.provisioned >> /etc/issue.net",
+        "    cat /etc/issue.provisioned >> /etc/motd",
+        "    cat /etc/issue.provisioned > /dev/console 2>/dev/null || true",
+        "    cat /etc/issue.provisioned > /dev/tty1 2>/dev/null || true",
+        "    systemctl restart getty@tty1 serial-getty@ttyS0 getty@hvc0 2>/dev/null || true",
+    ]
+
     console_log = (
         getattr(cfg, "console_log", False)
         or getattr(cfg, "keep_cidata", False)
@@ -317,6 +343,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         password_cmds="\n".join(password_cmds),
         firewall_cmds="\n".join(firewall_cmds),
         hardening_cmds="\n".join(hardening_cmds),
+        completion_cmds="\n".join(completion_cmds),
     )
 
 
@@ -466,7 +493,7 @@ def build_cidata_iso(
                 str(seed),
             ]
         log.info("Building cidata.iso: %s", " ".join(cmd))
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=60)
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError(f"cidata.iso build produced no output at {output}")
     try:

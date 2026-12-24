@@ -15,6 +15,7 @@ lifecycle and profile management.
 
 Detailed architectural, technical, and operational specifications are available in `docs/`:
 
+- [**VM-Provisioner Operator Guide**](docs/provisioner-guide.md): Vendor-agnostic command guide, simplified and detailed pre-flight tester specifications, and diagnostic scorecard resolution.
 - [**System Architecture & Topology**](docs/architecture.md): 4-tier model, WSL vs TrueNAS vs XCP-ng, 90/10 split, data flows, account boundary segregation, and Golden Template fast-clone topology.
 - [**TrueNAS SCALE Hypervisor Setup**](docs/truenas-setup.md): ZFS storage preparation, dedicated service account creation, physical console Linux bridge (`br0`) setup, minimal config, and full development lifecycle.
 - [**XCP-ng / XenServer Hypervisor Setup**](docs/xcpng-setup.md): Native XenAPI XML-RPC provisioning, Storage Repository selection, secondary virtual disk NoCloud seeding (`/dev/xvdb`), in-flight console/timeout stream patching, and Golden Template fast-cloning.
@@ -32,7 +33,7 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
                                           │                                    │
                                           │                            drivers/<hypervisor>.py
                                           ▼                                    ▼
-                                   CLI (__main__.py): create / destroy / status / render-iso / validate-site
+                                   CLI (__main__.py): create / destroy / status / render-iso / validate-site / preflight
 ```
 
 - **90% guest-portable layer — `cloud-init/` templates.** OS packages
@@ -192,16 +193,19 @@ vm-provisioner edit app-node-01
 # 4. Validate profile syntax, token, and MAC uniqueness
 vm-provisioner validate-site app-node-01
 
-# 5. Provision and boot the VM
+# 5. Actively probe the hypervisor host with pre-flight tester
+vm-provisioner preflight app-node-01
+
+# 6. Provision and boot the VM
 vm-provisioner create app-node-01 --wait
 
-# 6. Connect over SSH (keys pre-installed)
+# 7. Connect over SSH (keys pre-installed)
 ssh admin@<assigned-ip>
 
-# 7. Check live hypervisor state
+# 8. Check live hypervisor state
 vm-provisioner status app-node-01
 
-# 8. Destroy VM definition when iterating
+# 9. Destroy VM definition when iterating
 vm-provisioner destroy app-node-01
 ```
 
@@ -224,6 +228,8 @@ vm-provisioner render-iso [SITE] [-o OUT.iso] [--render-only]
     Render templates into cidata.iso; --render-only prints seed text to stdout.
 vm-provisioner validate-site [SITE]
     Verify profile schema, endpoint, token, and run MAC collision checks.
+vm-provisioner preflight [SITE]
+    Actively probe hypervisor host control plane, compute, RAM, storage, and networking before provisioning.
 vm-provisioner generate-mac [--prefix PREFIX]
     Generate a unique MAC address and verify it against all profiles and active ARP hosts.
 vm-provisioner get-image-hash [TARGET] [--update]
@@ -429,6 +435,14 @@ Available on all `vm-provisioner` commands:
 * **Example**:
   ```bash
   vm-provisioner validate-site just-in-thyme
+  ```
+
+### `vm-provisioner preflight`
+* **Syntax**: `vm-provisioner preflight [SITE]`
+* **Purpose**: Actively probes the hypervisor host over its control plane before provisioning. Checks API authentication, Xen HVM / KVM hardware extensions, available memory headroom, storage pool / SR health, write permissions on parent dataset, golden template presence, network bridge uplink, and MAC uniqueness.
+* **Example**:
+  ```bash
+  vm-provisioner preflight just-in-thyme
   ```
 
 ### `vm-provisioner generate-mac`

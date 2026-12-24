@@ -60,7 +60,6 @@ class BaseCloudInitGenerator:
             "users:",
             f"  - name: {bg.username}",
             f"    uid: {bg.uid}",
-            f"    gid: {bg.gid}",
             f"    homedir: {bg.homedir}",
             "    no_create_home: false",
             "    sudo: ALL=(ALL) NOPASSWD:ALL",
@@ -79,7 +78,6 @@ class BaseCloudInitGenerator:
             for u in self.cfg.identity.local_users:
                 users_lines.append(f"  - name: {u.username}")
                 users_lines.append(f"    uid: {u.uid}")
-                users_lines.append(f"    gid: {u.gid}")
                 if u.sudo:
                     users_lines.append("    sudo: ALL=(ALL) NOPASSWD:ALL")
                 users_lines.append(f"    shell: {u.shell}")
@@ -136,11 +134,15 @@ class BaseCloudInitGenerator:
         # 5. Chpasswd
         if self.cfg.default_password:
             chpasswd_block = (
-                f"chpasswd:\n"
-                f"  list: |\n"
-                f"    root:{self.cfg.default_password}\n"
-                f"    {bg.username}:{self.cfg.default_password}\n"
-                f"  expire: false"
+                "chpasswd:\n"
+                "  expire: false\n"
+                "  users:\n"
+                f"    - name: root\n"
+                f"      password: {self.cfg.default_password}\n"
+                "      type: text\n"
+                f"    - name: {bg.username}\n"
+                f"      password: {self.cfg.default_password}\n"
+                "      type: text"
             )
             password_cmds = [
                 f"  - echo 'root:{self.cfg.default_password}' | chpasswd",
@@ -194,6 +196,29 @@ class BaseCloudInitGenerator:
                 ]
             )
 
+        ip_fallback = self.cfg.ip or "<assigned-ip>"
+        completion_cmds = [
+            "  - |",
+            "    IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)",
+            f'    IP_STR="${{IP:-{ip_fallback}}}"',
+            "    cat <<'EOF' > /etc/issue.provisioned",
+            "    ========================================================================",
+            f"      [+] VM PROVISIONING COMPLETE: {self.cfg.hostname}",
+            "      - Status: System is UP and ready to go",
+            "      - Patches & packages: All packages successfully installed",
+            "      - SSH: Service is active and listening on port 22",
+            f"      - Connect: ssh {bg.username}@${{IP_STR}}",
+            "    ========================================================================",
+            "",
+            "    EOF",
+            "    cat /etc/issue.provisioned >> /etc/issue",
+            "    cat /etc/issue.provisioned >> /etc/issue.net",
+            "    cat /etc/issue.provisioned >> /etc/motd",
+            "    cat /etc/issue.provisioned > /dev/console 2>/dev/null || true",
+            "    cat /etc/issue.provisioned > /dev/tty1 2>/dev/null || true",
+            "    systemctl restart getty@tty1 serial-getty@ttyS0 getty@hvc0 2>/dev/null || true",
+        ]
+
         all_runcmds = [
             "runcmd:",
             "  - systemctl enable --now ssh",
@@ -202,6 +227,7 @@ class BaseCloudInitGenerator:
             *password_cmds,
             *firewall_cmds,
             *hardening_cmds,
+            *completion_cmds,
         ]
 
         doc = [

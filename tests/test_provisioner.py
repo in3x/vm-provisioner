@@ -249,6 +249,9 @@ class TestCloudInitRendering(unittest.TestCase):
         self.assertIn("ssh_pwauth: false", ud)
         self.assertIn("lock_passwd: true", ud)
         self.assertIn("disable_root: true", ud)
+        self.assertIn("[+] VM PROVISIONING COMPLETE: test-vm", ud)
+        self.assertIn("System is UP and ready to go", ud)
+        self.assertIn("systemctl restart getty@tty1", ud)
 
     def test_user_data_with_password(self):
         self.cfg.default_password = "mypassword"
@@ -260,11 +263,11 @@ class TestCloudInitRendering(unittest.TestCase):
         self.assertIn("disable_root: false", ud)
         self.assertIn("ssh_pwauth: true", ud)
 
-    def test_user_data_includes_uid_and_gid(self):
+    def test_user_data_includes_uid_and_homedir(self):
         files = render_all(self.cfg)
         ud = files["user-data"]
         self.assertIn("uid: 1000", ud)
-        self.assertIn("gid: 1000", ud)
+        self.assertIn("homedir: /usr/local/home/admin", ud)
 
     def test_user_data_mounts_aliases(self):
         self.cfg.mounts = [
@@ -854,6 +857,222 @@ class TestDrivers(unittest.TestCase):
                 ["tank/vms/tn-golden-disk", {"recursive": False}],
             )
 
+    def test_truenas_verify_storage_readiness_success(self):
+        d = TrueNASDriver(self.cfg)
+
+        def mock_call(method, params=None):
+            if method == "pool.query":
+                return [{"name": "tank", "status": "ONLINE"}]
+            if method == "pool.dataset.query":
+                return [
+                    {
+                        "id": "tank/vms",
+                        "readonly": {"value": "off"},
+                        "available": {"parsed": 500 * 1024**3},
+                    }
+                ]
+            return []
+
+        with mock.patch.object(d, "_call", side_effect=mock_call):
+            res = d.verify_storage_readiness()
+            self.assertEqual(res["pool"], "tank")
+            self.assertEqual(res["pool_status"], "ONLINE")
+            self.assertTrue(res["writable"])
+
+    def test_truenas_verify_storage_readiness_readonly_blocked(self):
+        d = TrueNASDriver(self.cfg)
+
+        def mock_call(method, params=None):
+            if method == "pool.query":
+                return [{"name": "tank", "status": "ONLINE"}]
+            if method == "pool.dataset.query":
+                return [
+                    {
+                        "id": "tank/vms",
+                        "readonly": {"value": "on"},
+                        "available": {"parsed": 500 * 1024**3},
+                    }
+                ]
+            return []
+
+        with mock.patch.object(d, "_call", side_effect=mock_call):
+            with self.assertRaises(DriverError) as ctx:
+                d.verify_storage_readiness()
+            self.assertIn("configured read-only", str(ctx.exception))
+
+    def test_truenas_verify_storage_readiness_pool_faulted(self):
+        d = TrueNASDriver(self.cfg)
+
+        def mock_call(method, params=None):
+            if method == "pool.query":
+                return [{"name": "tank", "status": "FAULTED"}]
+            return []
+
+        with mock.patch.object(d, "_call", side_effect=mock_call):
+            with self.assertRaises(DriverError) as ctx:
+                d.verify_storage_readiness()
+            self.assertIn("not healthy (status: FAULTED)", str(ctx.exception))
+
+    def test_xcpng_create_import_and_destroy_raw_disk(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-vdi-test", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-vdi-test")
+        d = XCPngDriver(cfg)
+
+        dummy_img = self.tmp / "test-disk.raw"
+        dummy_img.write_bytes(b"TEST RAW DISK DATA" * 100)
+
+        mock_proxy = mock.MagicMock()
+        with (
+            mock.patch.object(d, "_session") as sess,
+            mock.patch.object(
+                d, "_find_sr", return_value=("SR:1", {"name_label": "Local storage"})
+            ),
+            mock.patch.object(d, "_upload_vdi_data") as mock_upload,
+            mock.patch.object(d, "_xapi_call") as xcall,
+        ):
+            sess.return_value.__enter__.return_value = (mock_proxy, "session-123")
+            xcall.side_effect = lambda proxy, method, *args: {
+                "VDI.create": "VDI:NEW_RAW",
+                "VDI.get_record": {"VBDs": []},
+                "VDI.destroy": None,
+            }.get(method, "OK")
+
+            # 1. Test create raw VDI
+            vdi_ref = d.create_raw_vdi("test-disk", 1024 * 1024 * 100)
+            self.assertEqual(vdi_ref, "VDI:NEW_RAW")
+
+            # 2. Test import raw disk
+            d.import_raw_disk(vdi_ref, dummy_img)
+            mock_upload.assert_called_once()
+
+            # 3. Test destroy raw VDI
+            d.destroy_vdi(vdi_ref)
+
+    def test_xcpng_destroy_vdi_blocked_when_attached_to_vbd(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-vdi-blocked", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-vdi-blocked")
+        d = XCPngDriver(cfg)
+
+        mock_proxy = mock.MagicMock()
+        with (
+            mock.patch.object(d, "_session") as sess,
+            mock.patch.object(d, "_xapi_call") as xcall,
+        ):
+            sess.return_value.__enter__.return_value = (mock_proxy, "session-123")
+            xcall.side_effect = lambda proxy, method, *args: {
+                "VDI.get_record": {"VBDs": ["VBD:ATTACHED_TO_RUNNING_VM"]},
+            }.get(method, "OK")
+
+            with self.assertRaises(DriverError) as ctx:
+                d.destroy_vdi("VDI:IN_USE")
+            self.assertIn("currently attached to 1 VBD(s)", str(ctx.exception))
+
+    def test_truenas_preflight(self):
+        d = TrueNASDriver(self.cfg)
+
+        def mock_call(method, params=None):
+            if method == "system.info":
+                return {"version": "TrueNAS-SCALE-24.04"}
+            if method == "pool.query":
+                return [{"name": "tank", "status": "ONLINE"}]
+            if method == "pool.dataset.query":
+                return [
+                    {
+                        "id": "tank/vms",
+                        "readonly": {"value": "off"},
+                        "available": {"parsed": 500 * 1024**3},
+                    }
+                ]
+            if method == "interface.query":
+                return [
+                    {
+                        "name": "br0",
+                        "type": "BRIDGE",
+                        "state": {"link_state": "LINK_STATE_UP"},
+                    }
+                ]
+            if method == "vm.device.query":
+                return []
+            return []
+
+        with (
+            mock.patch.object(d, "_call", side_effect=mock_call),
+            mock.patch.object(d, "status", return_value={"state": "absent"}),
+            mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0)),
+        ):
+            checks = d.preflight()
+            self.assertTrue(len(checks) >= 6)
+            statuses = {c["category"]: c["status"] for c in checks}
+            self.assertEqual(statuses.get("Hypervisor Auth"), "PASS")
+            self.assertEqual(statuses.get("Storage Readiness"), "PASS")
+            self.assertEqual(statuses.get("VM Name Safety"), "PASS")
+
+    def test_xcpng_preflight(self):
+        cfg_dir = make_site_dir(self.tmp, "xcp-pref", driver="xcpng")
+        cfg = load_cfg(cfg_dir, "xcp-pref")
+        d = XCPngDriver(cfg)
+
+        mock_proxy = mock.MagicMock()
+        with (
+            mock.patch.object(d, "_session") as sess,
+            mock.patch.object(d, "status", return_value={"state": "absent"}),
+            mock.patch.object(
+                d,
+                "_find_template",
+                return_value=("TPL:1", {"name_label": "Other install media"}),
+            ),
+            mock.patch.object(
+                d,
+                "_find_sr",
+                return_value=(
+                    "SR:1",
+                    {
+                        "name_label": "Local storage",
+                        "physical_size": "2000000000000",
+                        "physical_utilisation": "100000000000",
+                    },
+                ),
+            ),
+            mock.patch.object(
+                d,
+                "_find_network",
+                return_value=("NET:1", {"name_label": "Pool network"}),
+            ),
+            mock.patch.object(d, "check_mac_in_use", return_value=None),
+            mock.patch.object(d, "_xapi_call") as xcall,
+        ):
+            sess.return_value.__enter__.return_value = (mock_proxy, "session-123")
+            xcall.side_effect = lambda proxy, method, *args: {
+                "host.get_all_records": {
+                    "HOST:1": {
+                        "capabilities": ["hvm-3.0-x86_64"],
+                        "enabled": True,
+                        "name_label": "master",
+                    }
+                },
+                "host.compute_free_memory": str(16 * 1024**3),
+            }.get(method, "OK")
+
+            checks = d.preflight()
+            self.assertTrue(len(checks) >= 6)
+            statuses = {c["category"]: c["status"] for c in checks}
+            self.assertEqual(statuses.get("Hypervisor Auth"), "PASS")
+            self.assertEqual(statuses.get("Compute Engine"), "PASS")
+            self.assertEqual(statuses.get("Memory Headroom"), "PASS")
+
+    def test_truenas_upload_file_ssh_preferred(self):
+        d = TrueNASDriver(self.cfg)
+        dummy_iso = self.tmp / "test.iso"
+        dummy_iso.write_bytes(b"ISO CONTENT")
+
+        with mock.patch("subprocess.run") as mock_subp:
+            mock_subp.return_value = mock.MagicMock(returncode=0)
+            d.upload_file(dummy_iso, "/mnt/tank/vms/test.iso")
+            mock_subp.assert_called_once()
+            args = mock_subp.call_args[0][0]
+            self.assertIn("ssh", args)
+            self.assertIn("cat > /mnt/tank/vms/test.iso", args)
+
     def test_unknown_driver(self):
         cfg_dir = make_site_dir(self.tmp, "weird", driver="xcpng")
         cfg = load_cfg(cfg_dir, "weird")
@@ -965,6 +1184,14 @@ class TestCLI(unittest.TestCase):
     def test_validate_site_ok(self):
         rc = self._run(["validate-site", "cli-vm"])
         self.assertEqual(rc, 0)
+
+    def test_preflight_ok(self):
+        with mock.patch("vm_provisioner.__main__.get_driver") as gd:
+            gd.return_value.preflight.return_value = [
+                {"status": "PASS", "category": "Test", "message": "all good", "fix": ""}
+            ]
+            rc = self._run(["preflight", "cli-vm"])
+            self.assertEqual(rc, 0)
 
     def test_render_iso_render_only(self):
         rc = self._run(["render-iso", "cli-vm", "--render-only"])

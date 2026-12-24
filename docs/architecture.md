@@ -37,7 +37,7 @@ flowchart TD
     ZipApp --> SiteConf
     ZipApp --> LocalCache
     ZipApp -->|WebSocket JSON-RPC 2.0 / Bearer Auth| TN_API
-    ZipApp -.->|Future xe / XenAPI| XCP_Master
+    ZipApp -->|XenAPI XML-RPC / HTTPS & SSH| XCP_Master
     TN_API --> TN_ZFS
     TN_API --> TN_KVM
     TN_ZFS -->|NFS Export / iSCSI Target| XCP_SR
@@ -137,7 +137,7 @@ By configuring Netplan v2 to match on hardware MAC address (`match: { macaddress
 137	### In-Flight Stream Patcher (`_ImageStreamPatcher`)
 138	To avoid generating multi-gigabyte temporary files on the operator workstation, `vm-provisioner` uses an in-flight byte stream patcher during raw image transmission:
 139	- **GRUB Timeout (`--grub-timeout [0-9]`)**: Replaces `b"set timeout=0"` with `b"set timeout=N"` (exact 13-byte match) to provide an interactive boot countdown in XenCenter/XO.
-140	- **Primary Console Routing (`--console-log` / `--keep-cidata`)**: Swaps `b"console=tty0 console=ttyS0,115200"` to `b"console=ttyS0,115200 console=tty0"` (exact 33-byte match), promoting the XenCenter VGA console (`tty0`) to primary `/dev/console` so systemd startup units and Cloud-Init logs paint directly on the graphical screen.
+140	- **Primary Console Routing (`--console-log`)**: Swaps `b"console=tty0 console=ttyS0,115200"` to `b"console=ttyS0,115200 console=tty0"` (exact 33-byte match), promoting the XenCenter VGA console (`tty0`) to primary `/dev/console` so systemd startup units and Cloud-Init logs paint directly on the graphical screen. Decoupled from `--keep-cidata` so debug file retention does not silently rewrite kernel arguments.
 141	
 142	---
 143	
@@ -231,6 +231,52 @@ The system recognizes four distinct account domains:
 2. **Authentication Mechanisms**:
    - The TrueNAS API uses a cryptographic API key generated in the web UI.
    - TrueNAS NFS shares use host IP allowlisting (e.g. allowing `192.168.1.10/32` belonging to the XCP-ng host), mapped to `maproot_user=root` or `nobody`. No TrueNAS user account login is used by NFS clients.
-3. **Privilege Isolation**:
-   - If an XCP-ng host is compromised, it only has access to its assigned NFS export dataset. It cannot access the TrueNAS REST API, delete other datasets, or manage hypervisor settings.
-   - If a TrueNAS API token is revoked, storage operations on existing XCP-ng NFS SRs continue uninterrupted.
+---
+
+## 5. Dual-Layer Validation Architecture
+
+To guarantee zero runtime surprises, `vm-provisioner` enforces a strict dual-layer testing pipeline before modifying any remote storage:
+
+```mermaid
+flowchart LR
+    subgraph Layer1 [Layer 1: Offline Local Syntax]
+        VS[vm-provisioner validate-site]
+        Schema[TOML Schema & Syntax]
+        Audit[Cloud-Init Users Access Audit]
+        LocalMAC[Local Site-Conf MAC Collisions]
+    end
+
+    subgraph Layer2 [Layer 2: Active Remote Pre-Flight]
+        PF[vm-provisioner preflight]
+        Auth[Live WebSocket / XML-RPC Auth]
+        Compute[Xen HVM / KVM Virtualization Engine]
+        Storage[Storage Pool & Writable Datasets]
+        Network[Linux Bridge & Live Hypervisor MAC Check]
+    end
+
+    Layer1 --> Layer2
+```
+
+1. **Layer 1: Offline Local Validation (`validate-site`)**:
+   - Zero-network syntax and schema verification.
+   - Audits Cloud-Init break-glass and local user accounts, verifying that every account has valid SSH keys or passwords.
+   - Evaluates local `site-conf/` profiles to detect duplicate MAC addresses across configs.
+2. **Layer 2: Active Hypervisor Pre-Flight (`preflight`)**:
+   - Actively probes hypervisor control planes over WebSocket or XML-RPC.
+   - Validates physical hardware virtualization extensions (Xen 64-bit HVM, KVM kernel modules).
+   - Validates memory headroom, storage pool health, parent dataset write permissions, and network bridge carrier states.
+   - Queries all active and stopped VM devices on the remote hypervisor to guarantee 100% MAC uniqueness across the estate.
+
+---
+
+## 6. Zero-Trust SSH Streaming Transport Tier
+
+In private lab and homelab environments, hypervisors often use self-signed TLS certificates or bare IP endpoints where Web PKI (X.509) verification fails.
+
+To prevent Man-in-the-Middle (MITM) attacks while eliminating certificate authority friction:
+1. **Host-Key Pinned SSH Pipes**:
+   - Both large raw OS images and small Cloud-Init seed files (`cidata.iso`) are streamed directly over authenticated SSH pipes (`ssh -o BatchMode=yes root@<host>`).
+   - Transport authentication relies on SSH host-key pinning (`~/.ssh/known_hosts`), providing mutual authentication and encryption without Web PKI dependency.
+2. **Native Platform Ingestion**:
+   - **TrueNAS**: Directly pipes the ISO into `/mnt/<pool>/<dataset>/cidata.iso` via `cat > ...`.
+   - **XCP-ng**: Directly pipes the raw seed bytes into Dom0's native `xe vdi-import uuid=<uuid> format=raw` over SSH, bypassing HTTP PUT upload limits on Dom0 port 443.

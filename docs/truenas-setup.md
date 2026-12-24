@@ -143,12 +143,15 @@ Follow this step-by-step cycle to validate, provision, iterate, and promote your
 ```
 
 ### Step 1: Data Setup & Validation
-Verify syntax, network reachability, and MAC collision safety without touching the hypervisor:
+Verify syntax, network reachability, and MAC collision safety without touching the hypervisor, then actively probe the host:
 ```bash
-# 1. Validate profile and test TrueNAS API connection
+# 1. Validate local profile syntax and secrets permissions
 vm-provisioner validate-site truenas-test-vm
 
-# 2. Inspect rendered Cloud-Init manifests (dry run)
+# 2. Actively probe TrueNAS host readiness (pool health, dataset writability, bridge status)
+vm-provisioner preflight truenas-test-vm
+
+# 3. Inspect rendered Cloud-Init manifests (dry run)
 vm-provisioner render-iso truenas-test-vm --render-only
 ```
 

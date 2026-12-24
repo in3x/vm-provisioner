@@ -67,6 +67,14 @@ This document outlines the security architecture, threat model, permission struc
   - Non-recursive deletion: `vm-provisioner` strictly forbids recursive ZFS dataset deletion calls on template datasets (`recursive: False`).
   - **Production Detachment**: Long-lived VMs can be decoupled from the parent snapshot using local ZFS replication (`zfs send | zfs receive`) as documented in [`docs/truenas-setup.md`](truenas-setup.md).
 
+### Boundary 7: Startup Seed Image & SSH Transport Security
+- **Threat**: Interception or tampering of the ~380 KB Cloud-Init seed (`cidata.iso`) in transit or from inside the guest. The seed contains full administrative root access (SSH authorized keys, sudo rules, and network configs).
+- **Vulnerability**: In private or lab infrastructure environments, hypervisors frequently use self-signed TLS certificates or bare IP addresses where `verify_ssl = false` is active, exposing HTTP multipart uploads to local Wi-Fi / LAN Man-in-the-Middle (MITM) attacks. Furthermore, un-ejected block devices (`/dev/sr0`, `/dev/xvdb`) expose seed credentials to unprivileged local users inside the guest.
+- **Controls**:
+  - **Host-Key Pinned SSH Streaming**: Sensitive seed data is piped directly over authenticated, host-key-pinned SSH connections (`ssh -o BatchMode=yes root@<host> "cat > /mnt/.../cidata.iso"` on TrueNAS, and `xe vdi-import` on XCP-ng Dom0), providing mutual cryptographic authentication without Web PKI dependencies.
+  - **In-Guest Block Device Bleed Protection**: The seed disk is declared `unpluggable: True` on XCP-ng and hot-unplugged and deleted (`VBD.unplug` $\rightarrow$ `VBD.destroy` $\rightarrow$ `VDI.destroy`) immediately upon verified SSH boot.
+  - **Local Workstation DAC Locking**: Temporary staging directories enforce `0700` and seed files enforce `0600`.
+
 ---
 
 ## 2. TrueNAS User Account & API Token Hardening

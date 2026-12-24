@@ -53,3 +53,43 @@ This document logs rejected architectural patterns and common operational traps 
 - **The Anti-Pattern:** Including `- name: root` inside the `users:` array in `user-data`.
 - **Why It Fails:** Cloud-Init's `cc_users_groups` module executes `useradd <name>` for every item in `users:`. When it attempts `useradd root`, Linux fails with exit code 9 (*"user 'root' already exists"*), which aborts the entire user setup module and prevents passwords from being assigned.
 - **Approved Alternative:** Manage `root` using `disable_root: false` and `chpasswd` (or direct shadow hashes via `usermod -p`). Keep the `users:` array strictly for non-root users (like `admin`).
+
+---
+
+### 7. Declaring `gid` in Cloud-Init `users:` Array
+
+- **The Anti-Pattern:** Adding `gid: 1000` under user definitions in `user-data`.
+- **Why It Fails:** Cloud-Init's user schema enforces `additionalProperties: false` and explicitly rejects `gid` (`'gid' was unexpected`). This triggers `schema.py[WARNING]: Invalid cloud-config provided` during boot, and `useradd` ignores the property.
+- **Approved Alternative:** Omit `gid` (Linux `useradd` automatically provisions a primary group matching the username) or specify the schema-compliant `primary_group: "<group_name>"`.
+
+---
+
+### 8. Using Deprecated `chpasswd.list` or Multiline Strings
+
+- **The Anti-Pattern:** Formatting `chpasswd` as a multiline string `list: |\n root:password` or list of strings.
+- **Why It Fails:** Cloud-Init $\ge 22.2$ deprecated `chpasswd.list` and emits deprecation warnings on boot, warning that multiline strings will become fatal errors in future releases.
+- **Approved Alternative:** Use structured dictionary lists under `chpasswd.users:` with `name`, `password`, and `type: text` (or `hash`).
+
+---
+
+### 9. Fail-Open Hypervisor Checks during Decommissioning
+
+- **The Anti-Pattern:** Catching network or RPC errors during snapshot clone queries and falling through into dataset deletion.
+- **Why It Fails:** If the hypervisor API times out or drops during clone dependency verification, assuming "no clones exist" and deleting the template zvol triggers recursive cascade destruction of all active production VMs cloned from the template.
+- **Approved Alternative:** All hypervisor dependency queries must fail closed: any network, RPC, or query error must immediately abort execution with a blocking `DriverError`.
+
+---
+
+### 10. Blindly Trusting Web PKI over Bare LAN IP Addresses
+
+- **The Anti-Pattern:** Relying on HTTPS over raw local IP endpoints (`https://192.168.x.x`) with `verify_ssl = false` to upload raw disks or bootstrap seeds.
+- **Why It Fails:** Disabling SSL verification permits Wi-Fi and LAN Man-in-the-Middle (MITM) attacks, allowing eavesdroppers to intercept Cloud-Init seeds containing root SSH keys and credentials.
+- **Approved Alternative:** Stream sensitive bootstrap artifacts (`cidata.iso` and raw images) directly over an authenticated, host-key-pinned SSH pipe (`~/.ssh/known_hosts`), which provides mutual authentication and encryption without Web PKI certificate authority friction.
+
+---
+
+### 11. Coupling `--keep-cidata` to Console Log Kernel Patching
+
+- **The Anti-Pattern:** Forcing in-flight kernel `console=` replacements whenever `--keep-cidata` is passed.
+- **Why It Fails:** `--keep-cidata` is intended to retain debug manifests and seed block devices for post-boot inspection; it should not silently rewrite the guest bootloader kernel arguments.
+- **Approved Alternative:** Keep `--keep-cidata` strictly focused on retention, and require explicit `--console-log` for in-flight console routing modifications.

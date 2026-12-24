@@ -285,6 +285,77 @@ class TrueNASDriver(BaseDriver):
             log.info("Created %s zvol %s (%d GiB ceiling)", mode, zvol, cfg.disk_gb)
         return zvol
 
+    def verify_storage_readiness(self) -> dict[str, Any]:
+        """Verify the TrueNAS storage pool, parent dataset, and write permissions."""
+        cfg = self.cfg
+        # 1. Verify pool exists and is healthy
+        try:
+            pools = self._call("pool.query", [[["name", "=", cfg.pool]]])
+            if not pools or not isinstance(pools, list):
+                raise DriverError(
+                    f"ZFS storage pool '{cfg.pool}' does not exist on TrueNAS."
+                )
+            pool_info = pools[0]
+            pool_status = pool_info.get("status")
+            if pool_status != "ONLINE":
+                raise DriverError(
+                    f"ZFS storage pool '{cfg.pool}' is not healthy (status: {pool_status})."
+                )
+        except DriverError:
+            raise
+        except Exception as exc:
+            raise DriverError(
+                f"Failed to query ZFS pool '{cfg.pool}' on TrueNAS: {exc}"
+            ) from exc
+
+        # 2. Verify parent dataset exists and is writable (not read-only)
+        dataset_path = f"{cfg.pool}/{cfg.dataset}"
+        try:
+            ds_list = self._call("pool.dataset.query", [[["id", "=", dataset_path]]])
+            if not ds_list or not isinstance(ds_list, list):
+                # Attempt creation to verify write access
+                self._call(
+                    "pool.dataset.create",
+                    [{"name": dataset_path, "type": "FILESYSTEM"}],
+                )
+                log.info("Created parent dataset %s on TrueNAS", dataset_path)
+                ds_list = self._call(
+                    "pool.dataset.query", [[["id", "=", dataset_path]]]
+                )
+
+            ds_info = ds_list[0] if ds_list else {}
+            readonly = ds_info.get("readonly", {})
+            val = readonly.get("value") if isinstance(readonly, dict) else str(readonly)
+            if val == "on":
+                raise DriverError(
+                    f"Dataset '{dataset_path}' is configured read-only (readonly=on). "
+                    "Cannot write VM disks."
+                )
+
+            avail_bytes = ds_info.get("available", {}).get("parsed", 0)
+            req_bytes = cfg.disk_gb * 1024**3
+            if avail_bytes and int(avail_bytes) < req_bytes:
+                log.warning(
+                    "Storage headroom low on %s: %d bytes available vs %d requested",
+                    dataset_path,
+                    avail_bytes,
+                    req_bytes,
+                )
+
+            return {
+                "pool": cfg.pool,
+                "pool_status": pool_status,
+                "dataset": dataset_path,
+                "writable": True,
+                "available_bytes": avail_bytes,
+            }
+        except DriverError:
+            raise
+        except Exception as exc:
+            raise DriverError(
+                f"Failed to verify write permissions on dataset '{dataset_path}': {exc}"
+            ) from exc
+
     def _is_zvol_empty(self, zvol: str) -> bool:
         """Return True if zvol is empty/unwritten (only initial ZFS metadata)."""
         try:
@@ -312,8 +383,14 @@ class TrueNASDriver(BaseDriver):
         ]
         log.info("Streaming base image to TrueNAS zvol over SSH...")
         log.info("Executing: %s < %s", " ".join(cmd), image)
-        with open(image, "rb") as f:
-            res = subprocess.run(cmd, stdin=f, check=False)
+        timeout_sec = max(300, int(image.stat().st_size / (2 * 1024 * 1024)))
+        try:
+            with open(image, "rb") as f:
+                res = subprocess.run(cmd, stdin=f, timeout=timeout_sec, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise DriverError(
+                f"SSH image streaming to root@{host} timed out after {timeout_sec}s."
+            ) from exc
         if res.returncode != 0:
             raise DriverError(
                 f"SSH image streaming to root@{host} failed (exit {res.returncode}).\n"
@@ -323,7 +400,50 @@ class TrueNASDriver(BaseDriver):
         log.info("Base image successfully streamed to /dev/zvol/%s", zvol)
 
     def upload_file(self, local_path: Path, remote_dest: str) -> None:
-        """Upload a file (e.g. cidata.iso) to TrueNAS SCALE via filesystem/put multipart upload."""
+        """Upload a file (e.g. cidata.iso) to TrueNAS SCALE.
+
+        Prefers direct authenticated SSH pipe to bypass self-signed TLS and multipart
+        HTTP limits, falling back to HTTP /filesystem/put if SSH is unavailable.
+        """
+        import subprocess
+
+        host = urllib.parse.urlparse(self.cfg.endpoint).hostname or self.cfg.endpoint
+        ssh_cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            f"root@{host}",
+            f"cat > {remote_dest}",
+        ]
+        try:
+            with open(local_path, "rb") as f:
+                res = subprocess.run(
+                    ssh_cmd, stdin=f, capture_output=True, timeout=15, check=False
+                )
+            if res.returncode == 0:
+                log.info(
+                    "Streamed %s to TrueNAS (%s) securely over SSH",
+                    local_path.name,
+                    remote_dest,
+                )
+                return
+            log.debug(
+                "SSH seed stream failed (exit %d: %s); falling back to HTTP put",
+                res.returncode,
+                res.stderr.decode("utf-8", "replace"),
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            log.debug(
+                "SSH seed stream connection error: %s; falling back to HTTP put", exc
+            )
+
+        # Fallback: HTTP multipart /filesystem/put
+        self._upload_file_http(local_path, remote_dest)
+
+    def _upload_file_http(self, local_path: Path, remote_dest: str) -> None:
+        """Fallback HTTP multipart upload to TrueNAS filesystem/put."""
         import uuid
 
         boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
@@ -353,25 +473,22 @@ class TrueNASDriver(BaseDriver):
             with urllib.request.urlopen(
                 req, timeout=self.cfg.timeout_sec, context=self._ctx
             ):
-                log.info("Uploaded %s to TrueNAS (%s)", local_path.name, remote_dest)
+                log.info(
+                    "Uploaded %s to TrueNAS (%s) via HTTP put",
+                    local_path.name,
+                    remote_dest,
+                )
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
-            log.warning(
-                "TrueNAS filesystem/put upload failed -> HTTP %d: %s. "
-                "If upload is restricted, transfer %s to %s manually (e.g. scp).",
-                exc.code,
-                detail,
-                local_path,
-                remote_dest,
-            )
+            raise DriverError(
+                f"TrueNAS filesystem/put upload failed -> HTTP {exc.code}: {detail}.\n"
+                f"Ensure SSH access to root@{self.cfg.endpoint} is permitted, or copy {local_path} to {remote_dest} manually."
+            ) from exc
         except urllib.error.URLError as exc:
-            log.warning(
-                "Could not reach TrueNAS filesystem/put: %s. "
-                "Ensure %s is available at %s on TrueNAS.",
-                exc.reason,
-                local_path,
-                remote_dest,
-            )
+            raise DriverError(
+                f"Could not reach TrueNAS filesystem/put: {exc.reason}.\n"
+                f"Ensure TrueNAS is reachable and {remote_dest} is writable."
+            ) from exc
 
     def _detect_nic_attach(self) -> str | None:
         """Auto-detect active bridge (br0) or physical uplink interface on TrueNAS."""
@@ -596,7 +713,11 @@ class TrueNASDriver(BaseDriver):
                     urllib.parse.urlparse(self.cfg.endpoint).hostname
                     or self.cfg.endpoint
                 )
-                subnet_prefix = host.rsplit(".", 1)[0] if "." in host else "192.168.21"
+                subnet_prefix = (
+                    host.rsplit(".", 1)[0]
+                    if "." in host
+                    else (self.cfg.ip.rsplit(".", 1)[0] if self.cfg.ip else "192.168.1")
+                )
 
                 # 1. Sweep from local WSL
                 sweep_subnet_ips(subnet_prefix)
@@ -620,7 +741,13 @@ class TrueNASDriver(BaseDriver):
                         or self.cfg.endpoint
                     )
                     subnet_prefix = (
-                        host.rsplit(".", 1)[0] if "." in host else "192.168.21"
+                        host.rsplit(".", 1)[0]
+                        if "." in host
+                        else (
+                            self.cfg.ip.rsplit(".", 1)[0]
+                            if self.cfg.ip
+                            else "192.168.1"
+                        )
                     )
                     # Fast parallel sweep on TrueNAS host over bridge
                     sweep_remote = (
@@ -898,3 +1025,231 @@ class TrueNASDriver(BaseDriver):
             log.info("Destroyed golden template zvol %s", zvol)
 
         return True
+
+    def preflight(self) -> list[dict[str, str]]:
+        """Run active pre-flight readiness checks against TrueNAS SCALE."""
+        import shutil
+        import subprocess
+
+        cfg = self.cfg
+        checks: list[dict[str, str]] = []
+
+        # 1. Workstation ISO tooling
+        iso_tool = shutil.which("xorriso") or shutil.which("genisoimage")
+        if iso_tool:
+            checks.append(
+                {
+                    "status": "PASS",
+                    "category": "Workstation Tools",
+                    "message": f"ISO builder found: {iso_tool}",
+                    "fix": "",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "status": "FAIL",
+                    "category": "Workstation Tools",
+                    "message": "Neither 'xorriso' nor 'genisoimage' found on workstation.",
+                    "fix": "Install with: sudo apt-get install -y xorriso",
+                }
+            )
+
+        # 2. Control Plane / WebSocket API authentication
+        try:
+            sys_info = self._call("system.info")
+            version = (
+                sys_info.get("version", "Unknown") if isinstance(sys_info, dict) else ""
+            )
+            checks.append(
+                {
+                    "status": "PASS",
+                    "category": "Hypervisor Auth",
+                    "message": f"TrueNAS WebSocket API authenticated ({version})",
+                    "fix": "",
+                }
+            )
+        except (DriverError, ConnectionError, OSError) as exc:
+            checks.append(
+                {
+                    "status": "FAIL",
+                    "category": "Hypervisor Auth",
+                    "message": f"Cannot connect/authenticate to TrueNAS: {exc}",
+                    "fix": f"Verify endpoint '{cfg.endpoint}' and API token in site-conf/{cfg.site}/secrets.toml",
+                }
+            )
+            return checks
+
+        # 3. VM Name Uniqueness
+        try:
+            st = self.status()
+            if st.get("state") == "absent":
+                checks.append(
+                    {
+                        "status": "PASS",
+                        "category": "VM Name Safety",
+                        "message": f"VM '{cfg.vm_name}' does not exist on hypervisor (name is free)",
+                        "fix": "",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "status": "FAIL",
+                        "category": "VM Name Safety",
+                        "message": f"VM '{cfg.vm_name}' already exists on hypervisor (ID: {st.get('id')}, state: {st.get('state')})",
+                        "fix": f"Run 'vm-provisioner destroy {cfg.site}' or choose a different vm.name",
+                    }
+                )
+        except (DriverError, ConnectionError, OSError) as exc:
+            checks.append(
+                {
+                    "status": "WARN",
+                    "category": "VM Name Safety",
+                    "message": f"Could not verify VM uniqueness: {exc}",
+                    "fix": "",
+                }
+            )
+
+        # 4. Storage Pool & Dataset Readiness
+        try:
+            st_res = self.verify_storage_readiness()
+            checks.append(
+                {
+                    "status": "PASS",
+                    "category": "Storage Readiness",
+                    "message": f"ZFS pool '{st_res['pool']}' is ONLINE, dataset '{st_res['dataset']}' is writable",
+                    "fix": "",
+                }
+            )
+        except (DriverError, ConnectionError, OSError) as exc:
+            checks.append(
+                {
+                    "status": "FAIL",
+                    "category": "Storage Readiness",
+                    "message": f"Storage validation failed: {exc}",
+                    "fix": f"Ensure pool '{cfg.pool}' is healthy and dataset '{cfg.dataset}' exists with write permissions",
+                }
+            )
+
+        # 5. Golden Template & Fast-Clone Check
+        if getattr(cfg, "template", ""):
+            snap_name = f"{cfg.pool}/{cfg.dataset}/{cfg.template}-disk@golden"
+            if self._dataset_exists(snap_name):
+                checks.append(
+                    {
+                        "status": "PASS",
+                        "category": "Golden Template",
+                        "message": f"Golden template snapshot '{snap_name}' verified (fast-clone ready)",
+                        "fix": "",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "status": "WARN",
+                        "category": "Golden Template",
+                        "message": f"Golden template snapshot '{snap_name}' not found on TrueNAS.",
+                        "fix": f"Run 'vm-provisioner create-template {cfg.site} --name {cfg.template}' to ingest template once",
+                    }
+                )
+
+        # 6. Network Bridge / Uplink
+        bridge_name = cfg.nic_attach or self._detect_nic_attach()
+        if bridge_name:
+            checks.append(
+                {
+                    "status": "PASS",
+                    "category": "Network Bridge",
+                    "message": f"Virtual NIC bound to active TrueNAS interface: {bridge_name}",
+                    "fix": "",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "status": "WARN",
+                    "category": "Network Bridge",
+                    "message": "No active bridge or physical uplink interface detected on TrueNAS.",
+                    "fix": "Configure Linux Bridge 'br0' on TrueNAS console per docs/truenas-setup.md",
+                }
+            )
+
+        # 7. MAC Address Safety
+        try:
+            in_use = self.check_mac_in_use(cfg.mac_address)
+            if not in_use:
+                checks.append(
+                    {
+                        "status": "PASS",
+                        "category": "MAC Address Safety",
+                        "message": f"MAC address {cfg.mac_address} is unique across all hypervisor devices",
+                        "fix": "",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "status": "FAIL",
+                        "category": "MAC Address Safety",
+                        "message": f"MAC address {cfg.mac_address} is already assigned to VM '{in_use}'",
+                        "fix": "Run 'vm-provisioner generate-mac' to pick a unique MAC",
+                    }
+                )
+        except (DriverError, ConnectionError, OSError) as exc:
+            checks.append(
+                {
+                    "status": "WARN",
+                    "category": "MAC Address Safety",
+                    "message": f"Could not verify hypervisor MAC usage: {exc}",
+                    "fix": "",
+                }
+            )
+
+        # 8. Host SSH Streaming Access
+        host = urllib.parse.urlparse(cfg.endpoint).hostname or cfg.endpoint
+        try:
+            res = subprocess.run(
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    f"root@{host}",
+                    "command -v dd",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if res.returncode == 0:
+                checks.append(
+                    {
+                        "status": "PASS",
+                        "category": "SSH Stream Pipe",
+                        "message": f"Root SSH access to root@{host} verified (dd ready for image stream)",
+                        "fix": "",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "status": "WARN",
+                        "category": "SSH Stream Pipe",
+                        "message": f"Root SSH to root@{host} not answering or key not authorized.",
+                        "fix": "Authorize workstation SSH key in /root/.ssh/authorized_keys on TrueNAS for fast block streaming",
+                    }
+                )
+        except (subprocess.SubprocessError, OSError) as exc:
+            checks.append(
+                {
+                    "status": "WARN",
+                    "category": "SSH Stream Pipe",
+                    "message": f"SSH connection test to root@{host} skipped: {exc}",
+                    "fix": "",
+                }
+            )
+
+        return checks

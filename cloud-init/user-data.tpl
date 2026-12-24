@@ -46,3 +46,4 @@ runcmd:
 {password_cmds}
 {firewall_cmds}
 {hardening_cmds}
+{completion_cmds}

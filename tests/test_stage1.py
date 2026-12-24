@@ -165,7 +165,6 @@ class TestBaseCloudInitGenerator(unittest.TestCase):
         # Local user >= 2000 rendered when provider == "none"
         self.assertIn("name: eric", ud)
         self.assertIn("uid: 2000", ud)
-        self.assertIn("gid: 2000", ud)
         self.assertIn("ssh-ed25519 AAAAC3_eric eric@workstation", ud)
 
     def test_generator_catches_invalid_uid_directly(self):
