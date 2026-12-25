@@ -13,7 +13,7 @@ Configuration is managed in two explicit stages, completely decoupling generic u
 │  └── secrets.toml      │
 └───────────┬────────────┘
             │
-            │ Stage 1: admin/site-profile.sh <site>
+            │ Stage 1: site-profile <site>
             ▼
 ┌────────────────────────┐
 │ ~/.config/vm-prov/     │ User State (Outside repository, XDG directory)
@@ -30,8 +30,8 @@ Configuration is managed in two explicit stages, completely decoupling generic u
 ```
 
 ### Stage 1 Mechanics
-- **First Run (Initialization)**: `admin/site-profile.sh <site>` initializes `~/.config/vm-provisioner/site-conf/<site>/vm-provisioner.conf` and creates an empty external secrets file `~/.config/vm-provisioner/secrets/<site>.toml` with permissions strictly enforced at `0600`.
-- **Subsequent Runs (Upstream Merge)**: When upstream adds new configuration sections (e.g. `[mounts]` or `[hardening]`), `admin/site-profile.sh` performs a key-wise deep merge. It appends newly introduced keys with their default values into the site profile while strictly preserving all existing site-customized values.
+- **First Run (Initialization)**: `site-profile <site>` initializes `~/.config/vm-provisioner/site-conf/<site>/vm-provisioner.conf` and creates an empty external secrets file `~/.config/vm-provisioner/secrets/<site>.toml` with permissions strictly enforced at `0600`.
+- **Subsequent Runs (Upstream Merge)**: When upstream adds new configuration sections (e.g. `[mounts]` or `[hardening]`), `site-profile` performs a key-wise deep merge. It appends newly introduced keys with their default values into the site profile while strictly preserving all existing site-customized values.
 
 ---
 

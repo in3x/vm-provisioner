@@ -75,7 +75,7 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
   (`match: { macaddress: "..." }`) in Netplan v2 — never by kernel interface name
   (`enp0s3` vs `eth0`), which differs across TrueNAS SCALE, XCP-ng, and
   libvirt/KVM.
-  - **Auto-generation:** `admin/site-profile.sh` automatically generates a fresh,
+  - **Auto-generation:** `site-profile` automatically generates a fresh,
     unique `52:54:00:xx:xx:xx` MAC for every newly initialized site profile.
   - **Collision detection:** Both `validate-site` and `create` scan all existing
     site profiles, the local network ARP cache (`/proc/net/arp`, `ip neigh`), and
@@ -95,7 +95,7 @@ vm-provisioner/
 ├── conf/
 │   ├── vm-provisioner.conf         # Canonical upstream TOML template
 │   └── secrets.toml                # Upstream secrets template with placeholders
-├── admin/site-profile.sh           # Two-stage profile creator & upstream merge tool
+├── admin/dependencies.sh           # Host hypervisor connectivity checks
 ├── cloud-init/*.tpl                # NoCloud user-data / meta-data / network-config
 ├── docs/                           # Architecture, design, security, and hypervisor guides
 │   ├── architecture.md             # Topology & 90/10 split
@@ -181,7 +181,7 @@ Once hypervisor prerequisites are met ([TrueNAS](docs/truenas-setup.md) or [XCP-
 
 ```bash
 # 1. Initialize site profile from canonical templates
-admin/site-profile.sh app-node-01
+site-profile app-node-01
 
 # 2. Add hypervisor credentials to external secrets (~/.config/vm-provisioner/secrets/)
 # TrueNAS: API Key | XCP-ng: root:password
@@ -240,7 +240,6 @@ vm-provisioner get-image-hash [TARGET] [--update]
 
 | Script | Purpose | Privileges | Anchor Link |
 | :--- | :--- | :--- | :--- |
-| `admin/site-profile.sh` | Two-stage profile creator, secrets manager & upstream merge | User | [`admin/site-profile.sh`](#adminsite-profilesh) |
 | `scripts/build-zipapp.sh` | Package `dist/vm-provisioner.pyz` (stdlib guard included) | User | [`scripts/build-zipapp.sh`](#scriptsbuild-zipappsh) |
 | `scripts/install.sh` | Install zipapp to `~/.local/bin` with `~/.bashrc.d` drop-in | User | [`scripts/install.sh`](#scriptsinstallsh) |
 | `scripts/uninstall.sh` | Clean removal of binaries (`--purge-data` removes cache) | User | [`scripts/uninstall.sh`](#scriptsuninstallsh) |

@@ -31,7 +31,7 @@ Repository (Git/JJ - 100% Stateless):
 ├── conf/
 │   ├── vm-provisioner.conf       # Canonical non-secret upstream template
 │   └── secrets.toml              # Upstream secret template with placeholders
-├── admin/site-profile.sh         # Management, validation & migration runner
+├── admin/                        # Optional repo-specific administrative tools
 └── src/                          # Pure engine code
 
 User State (XDG Config - Outside Repository):
@@ -71,18 +71,18 @@ Secrets:
 
 ---
 
-## 4. Operational Lifecycle (`admin/site-profile.sh`)
+## 4. Operational Lifecycle (`site-profile`)
 
-Every project adopting this pattern provides a unified management runner:
+The universal `site-profile` command (globally accessible via `~/.local/bin/site-profile`) manages the complete profile lifecycle across all projects:
 
 | Command | Action |
 | :--- | :--- |
-| `site-profile.sh <site>` | Initializes `~/.config/<project>/site-conf/<site>/` and `~/.config/<project>/secrets/<site>.toml` (chmod 0600) from upstream templates. |
-| `site-profile.sh --validate <site>` | Audits both profile and external secrets; strictly verifies `0600` permissions and asserts no Cloud-Init user is locked out. |
-| `site-profile.sh --secrets <site>` | Opens external secrets file in `$EDITOR` / `nano` and enforces `chmod 600` upon save. |
-| `site-profile.sh --migrate <site>` | Automatically migrates legacy in-repo `api-token` files and passwords to `~/.config/<project>/secrets/<site>.toml`. |
-| `site-profile.sh --backup [OUT_DIR]` | Packages `~/.config/<project>/` (`site-conf/` and `secrets/`) into a secure `chmod 0600` tarball. |
-| `site-profile.sh --restore <FILE>` | Restores site profiles and secrets on any workstation, strictly enforcing `0700` directory and `0600` file permissions. |
+| `site-profile <site>` | Initializes `~/.config/<project>/site-conf/<site>/` and `~/.config/<project>/secrets/<site>.toml` (chmod 0600) from upstream templates. |
+| `site-profile --validate <site>` | Audits both profile and external secrets; strictly verifies `0600` permissions and asserts no Cloud-Init user is locked out. |
+| `site-profile --secrets <site>` | Opens external secrets file in `$EDITOR` / `nano` and enforces `chmod 600` upon save. |
+| `site-profile --migrate <site>` | Automatically migrates legacy in-repo `api-token` files and passwords to `~/.config/<project>/secrets/<site>.toml`. |
+| `site-profile --backup [OUT_DIR]` | Packages `~/.config/<project>/` (`site-conf/` and `secrets/`) into a secure `chmod 0600` tarball. |
+| `site-profile --restore <FILE>` | Restores site profiles and secrets on any workstation, strictly enforcing `0700` directory and `0600` file permissions. |
 
 ---
 
@@ -92,14 +92,14 @@ With this pattern, moving to a new workstation or recovering from disaster is tr
 
 ```bash
 # On old workstation:
-./admin/site-profile.sh --backup /safe/usb/backups/
+site-profile --backup /safe/usb/backups/
 
 # On new workstation:
 git clone <repo> ~/Projects/vm-provisioner
-./admin/site-profile.sh --restore /safe/usb/backups/vm-provisioner-sites-YYYYMMDD.tar.gz
+site-profile --restore /safe/usb/backups/vm-provisioner-sites-YYYYMMDD.tar.gz
 
 # Verify:
-./admin/site-profile.sh --validate <site>
+site-profile --validate <site>
 vm-provisioner status <site>
 ```
 All machine specifications, IP reservations, MAC addresses, and hypervisor tokens are restored instantly.
