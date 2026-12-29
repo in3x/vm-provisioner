@@ -1,5 +1,9 @@
 # vm-provisioner
 
+> **The 2/3-Layer Rule in One Sentence**: **`vm-provisioner` builds the computer; [`vm-appliances`](../vm-appliances) installs and updates the software.**
+> * **Layer 1 (`vm-provisioner`)**: Orchestrates hypervisors (TrueNAS / XCP-ng), storage (zvols / VDIs), networking (Netplan / MACs), NoCloud Cloud-Init seeds, and SSH access.
+> * **Layer 2 (`vm-appliances`)**: Connects over SSH to deploy, compile, configure, and maintain application payloads (e.g. Xen Orchestra, Borg backup, Gitea).
+
 Hypervisor-modular VM provisioning and Cloud-Init bootstrapper. It turns a
 declarative **site profile** (`site-conf/<site>/`) into a running, SSH-accessible
 Linux VM ready to host services such as an `xcp-ng-borg-backup` orchestrator.
