@@ -14,13 +14,16 @@ package_update: {package_update}
 package_upgrade: false
 package_reboot_if_required: false
 
+{output_block}
+
 {packages_block}
 
 {write_files_block}
 
 bootcmd:
   - mkdir -p /usr/local/home
-  - systemctl enable --now ssh 2>/dev/null || true
+  - rm -f /etc/ssh/sshd_not_to_be_run
+  - ssh-keygen -A 2>/dev/null || true
 
 users:
 {users_block}

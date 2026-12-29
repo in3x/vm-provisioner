@@ -93,3 +93,13 @@ This document logs rejected architectural patterns and common operational traps 
 - **The Anti-Pattern:** Forcing in-flight kernel `console=` replacements whenever `--keep-cidata` is passed.
 - **Why It Fails:** `--keep-cidata` is intended to retain debug manifests and seed block devices for post-boot inspection; it should not silently rewrite the guest bootloader kernel arguments.
 - **Approved Alternative:** Keep `--keep-cidata` strictly focused on retention, and require explicit `--console-log` for in-flight console routing modifications.
+
+---
+
+### 12. Fast-Cloning Templates Without Chain Decoupling (VHD & ZFS Dependency Chains)
+
+- **The Anti-Pattern:** Relying on hypervisor copy-on-write "Fast Clone" mechanisms (`zfs clone` on TrueNAS SCALE or VHD differencing fast-clones on XCP-ng) to provision production virtual machines.
+- **Why It Fails / Root Cause:** Fast-cloning trades a few seconds of initial transfer time for dangerous, long-term storage dependency chains:
+  1. **XCP-ng / XenServer (VHD Differencing Chains)**: Fast-cloning links child VHDs back to the parent template VHD. Over time, snapshots and clones grow chains toward Xen's hard 30-VHD limit, cause significant read-latency amplification, trigger VDI locks and timeouts during background leaf-coalesce operations on NFS SRs, and risk destroying every child VM if the parent VHD is ever damaged or moved.
+  2. **TrueNAS SCALE (ZFS Snapshot Tethers & Cascade Destruction)**: Clones are permanently tethered to the parent snapshot (`@golden`). If an operator or automated cleanup executes recursive dataset destruction (`zfs destroy -R`) on the template, ZFS instantly eradicates every production child VM in the chain.
+- **Approved Alternative:** Stream or copy the base OS image directly into an independent, unchained virtual disk (an independent zvol on TrueNAS, or a standalone base VHD on XCP-ng). While streaming takes ~45 seconds over the network, the resulting VM has **zero parent dependencies**, zero coalesce overhead, and can be deleted, backed up, or encrypted in total isolation without risking any other machine.

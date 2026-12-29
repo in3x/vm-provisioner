@@ -206,11 +206,9 @@ To perform an end-to-end scrub and re-install:
 
 ---
 
-## 5. The Golden Template Fast-Clone Pattern (EXTREME DANGER: ZFS Clone Dependency Chains)
+## 5. Storage Isolation: Why Template Fast-Cloning is an Anti-Pattern
 
-On TrueNAS SCALE, you can achieve sub-second VM instantiation and eliminate 3.0 GiB Wi-Fi transfers using ZFS snapshot fast-cloning (`zfs clone`). 
-
-However, ZFS clones introduce an **EXTREME DANGER** to your storage pool that every operator must understand:
+`vm-provisioner` strictly enforces **Standalone Disk Isolation** (see [Anti-Pattern #12](anti-patterns.md#12-fast-cloning-templates-without-chain-decoupling-vhd--zfs-dependency-chains)). While fast-cloning via `zfs clone` allows sub-second disk instantiation, it introduces an **extreme risk of cascade destruction**:
 
 ```mermaid
 flowchart TD

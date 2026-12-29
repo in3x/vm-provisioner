@@ -349,28 +349,9 @@ Available on all `vm-provisioner` commands:
   vm-provisioner stream-image truenas-test-vm
   ```
 
-### `vm-provisioner create-template`
-* **Syntax**: `vm-provisioner create-template [SITE] [--name TEMPLATE_NAME] [--sr SR_NAME]`
-* **Purpose**: Builds a golden master VM template on the hypervisor (XCP-ng template record + read-only master VDI, or TrueNAS zvol `@golden` snapshot). Streams the 3.0 GiB OS image once with pre-baked 5-second GRUB menu and VGA console routing, and enables sub-second copy-on-write fast-cloning.
-* **Options**:
-  * `--name TEMPLATE_NAME`: Custom template label (defaults to `<site>-template`).
-  * `--sr SR_NAME`: Target Storage Repository name on hypervisor (defaults to site's configured `sr_name`).
-* **Example**:
-  ```bash
-  vm-provisioner create-template just-in-thyme --name debian-12-golden
-  ```
-
-### `vm-provisioner destroy-template`
-* **Syntax**: `vm-provisioner destroy-template [SITE] [--name TEMPLATE_NAME]`
-* **Purpose**: Deletes a golden master VM template and wipes its underlying master disk from the hypervisor storage pool. On TrueNAS, fails closed and hard-blocks deletion if any active child clones depend on the snapshot.
-* **Example**:
-  ```bash
-  vm-provisioner destroy-template just-in-thyme --name debian-12-golden
-  ```
-
 ### `vm-provisioner list-templates`
 * **Syntax**: `vm-provisioner list-templates [SITE]`
-* **Purpose**: Queries and displays all available stock and golden templates on the hypervisor, showing vCPUs, memory, and disk presence.
+* **Purpose**: Queries and displays all available base VM templates on the hypervisor.
 * **Example**:
   ```bash
   vm-provisioner list-templates just-in-thyme

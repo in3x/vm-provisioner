@@ -100,7 +100,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     keep_cidata = getattr(args, "keep_cidata", False) or getattr(
         cfg, "keep_cidata", False
     )
-    iso = build_cidata_iso(cfg, out_dir / "cidata.iso", keep_rendered=keep_cidata)
+    iso = build_cidata_iso(cfg, out_dir / "cidata.iso", keep_rendered=True)
     image = fetch_image(cfg.image_url, cfg.image_sha256)
 
     # Force re-stream if explicitly requested via --stream
@@ -185,30 +185,6 @@ def cmd_rescue(args: argparse.Namespace) -> int:
         print(
             f"[+] VM '{cfg.vm_name}' booted into rescue mode with ISO '{args.iso}': {res}"
         )
-    return 0
-
-
-def cmd_create_template(args: argparse.Namespace) -> int:
-    _, cfg = _load(args)
-    driver = get_driver(cfg)
-    tpl_name = args.name or getattr(cfg, "template", "") or f"{cfg.site}-template"
-    image = fetch_image(cfg.image_url, cfg.image_sha256)
-    print(f"[*] Building golden template '{tpl_name}' on {cfg.driver}...")
-    res = driver.create_template(tpl_name, image, sr_name=args.sr or "")
-    print(f"[+] Golden template created successfully: {res}")
-    return 0
-
-
-def cmd_destroy_template(args: argparse.Namespace) -> int:
-    _, cfg = _load(args)
-    driver = get_driver(cfg)
-    tpl_name = args.name or getattr(cfg, "template", "") or f"{cfg.site}-template"
-    print(f"[*] Destroying golden template '{tpl_name}' on {cfg.driver}...")
-    ok = driver.destroy_template(tpl_name)
-    if ok:
-        print(f"[+] Successfully destroyed golden template '{tpl_name}'")
-    else:
-        print(f"[-] Template '{tpl_name}' not found on hypervisor")
     return 0
 
 
@@ -642,25 +618,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_cleanup_seed)
 
     sp = sub.add_parser(
-        "create-template",
-        help="Build a golden master VM template with pre-imported OS disk",
-    )
-    add_site(sp)
-    sp.add_argument("--name", help="Custom template name (default: <site>-template)")
-    sp.add_argument("--sr", help="Target Storage Repository name on hypervisor")
-    sp.set_defaults(func=cmd_create_template)
-
-    sp = sub.add_parser(
-        "destroy-template",
-        help="Delete a golden master VM template and its disk images",
-    )
-    add_site(sp)
-    sp.add_argument("--name", help="Template name to delete (default: <site>-template)")
-    sp.set_defaults(func=cmd_destroy_template)
-
-    sp = sub.add_parser(
         "list-templates",
-        help="List available stock and golden templates on the hypervisor",
+        help="List available base VM templates on the hypervisor",
     )
     add_site(sp)
     sp.set_defaults(func=cmd_list_templates)

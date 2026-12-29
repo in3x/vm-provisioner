@@ -57,6 +57,10 @@ if [[ -n "$forbidden" ]]; then
     exit 1
 fi
 
+# Sync canonical cloud-init templates into package templates
+mkdir -p "$SRC_DIR/vm_provisioner/templates"
+cp "$REPO_ROOT/cloud-init/"*.tpl "$SRC_DIR/vm_provisioner/templates/"
+
 mkdir -p "$DIST_DIR"
 rm -f "$OUT"
 python3 -m zipapp "$SRC_DIR" \

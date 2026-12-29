@@ -93,10 +93,27 @@ class BaseCloudInitGenerator:
         agent_cmds: list[str] = []
         if packages:
             if self.cfg.driver == "xcpng":
-                if "xe-guest-utilities" not in packages:
-                    packages.append("xe-guest-utilities")
-                agent_cmds.append(
-                    "  - systemctl enable --now xe-daemon 2>/dev/null || systemctl enable --now xe-guest-utilities 2>/dev/null || true"
+                agent_cmds.extend(
+                    [
+                        "  - mkdir -p /mnt/guest-tools",
+                        "  - |",
+                        "    for cd in /dev/sr0 /dev/sr1 /dev/sr2 /dev/cdrom*; do",
+                        "      if mount -o ro \"$cd\" /mnt/guest-tools 2>/dev/null; then",
+                        "        if [ -d /mnt/guest-tools/Linux ]; then",
+                        "          echo '=== Installing official xe-guest-utilities from guest-tools.iso ==='",
+                        "          if compgen -G '/mnt/guest-tools/Linux/xe-guest-utilities*.deb' > /dev/null; then",
+                        "            dpkg -i /mnt/guest-tools/Linux/xe-guest-utilities*.deb 2>/dev/null || true",
+                        "          elif [ -f /mnt/guest-tools/Linux/install.sh ]; then",
+                        "            bash /mnt/guest-tools/Linux/install.sh -d debian -n < /dev/null 2>/dev/null || true",
+                        "          fi",
+                        "          umount /mnt/guest-tools 2>/dev/null || true",
+                        "          break",
+                        "        fi",
+                        "        umount /mnt/guest-tools 2>/dev/null || true",
+                        "      fi",
+                        "    done",
+                        "  - systemctl enable --now xe-daemon 2>/dev/null || systemctl enable --now xe-guest-utilities 2>/dev/null || true",
+                    ]
                 )
             elif self.cfg.driver == "truenas":
                 if "qemu-guest-agent" not in packages:
@@ -288,7 +305,7 @@ class BaseCloudInitGenerator:
                 )
             mode_block = "\n".join(parts)
         else:
-            mode_block = "      dhcp4: true"
+            mode_block = "      dhcp4: true\n      dhcp-identifier: mac"
             if self.cfg.dns:
                 mode_block += f"\n      nameservers:\n        addresses: [{', '.join(self.cfg.dns)}]"
 

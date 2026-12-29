@@ -109,6 +109,7 @@ def render_network_config(cfg: SiteConfig, template: str) -> str:
     else:
         mode_block = (
             "      dhcp4: true\n"
+            "      dhcp-identifier: mac\n"
             + (
                 f"      nameservers:\n        addresses: [{', '.join(cfg.dns)}]"
                 if cfg.dns
@@ -140,10 +141,27 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
     agent_cmds: list[str] = []
     if packages:
         if cfg.driver == "xcpng":
-            if "xe-guest-utilities" not in packages:
-                packages.append("xe-guest-utilities")
-            agent_cmds.append(
-                "  - systemctl enable --now xe-daemon 2>/dev/null || systemctl enable --now xe-guest-utilities 2>/dev/null || true"
+            agent_cmds.extend(
+                [
+                    "  - mkdir -p /mnt/guest-tools",
+                    "  - |",
+                    "    for cd in /dev/sr0 /dev/sr1 /dev/sr2 /dev/cdrom*; do",
+                    "      if mount -o ro \"$cd\" /mnt/guest-tools 2>/dev/null; then",
+                    "        if [ -d /mnt/guest-tools/Linux ]; then",
+                    "          echo '=== Installing official xe-guest-utilities from guest-tools.iso ==='",
+                    "          if compgen -G '/mnt/guest-tools/Linux/xe-guest-utilities*.deb' > /dev/null; then",
+                    "            dpkg -i /mnt/guest-tools/Linux/xe-guest-utilities*.deb 2>/dev/null || true",
+                    "          elif [ -f /mnt/guest-tools/Linux/install.sh ]; then",
+                    "            bash /mnt/guest-tools/Linux/install.sh -d debian -n < /dev/null 2>/dev/null || true",
+                    "          fi",
+                    "          umount /mnt/guest-tools 2>/dev/null || true",
+                    "          break",
+                    "        fi",
+                    "        umount /mnt/guest-tools 2>/dev/null || true",
+                    "      fi",
+                    "    done",
+                    "  - systemctl enable --now xe-daemon 2>/dev/null || systemctl enable --now xe-guest-utilities 2>/dev/null || true",
+                ]
             )
         elif cfg.driver == "truenas":
             if "qemu-guest-agent" not in packages:
@@ -235,13 +253,9 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         chpasswd_block = (
             "chpasswd:\n"
             "  expire: false\n"
-            "  users:\n"
-            f"    - name: root\n"
-            f"      password: {password}\n"
-            "      type: text\n"
-            f"    - name: {bg.username}\n"
-            f"      password: {password}\n"
-            "      type: text"
+            "  list: |\n"
+            f"    root:{password}\n"
+            f"    {bg.username}:{password}"
         )
         password_cmds = [
             f"  - echo 'root:{password}' | chpasswd",
@@ -313,6 +327,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         "    cat /etc/issue.provisioned >> /etc/motd",
         "    cat /etc/issue.provisioned > /dev/console 2>/dev/null || true",
         "    cat /etc/issue.provisioned > /dev/tty1 2>/dev/null || true",
+        "    cat /etc/issue.provisioned > /dev/tty0 2>/dev/null || true",
         "    systemctl restart getty@tty1 serial-getty@ttyS0 getty@hvc0 2>/dev/null || true",
     ]
 
@@ -320,6 +335,7 @@ def render_user_data(cfg: SiteConfig, template: str) -> str:
         getattr(cfg, "console_log", False)
         or getattr(cfg, "keep_cidata", False)
         or bool(getattr(cfg, "raw", {}).get("vm", {}).get("console_log", False))
+        or bool(getattr(cfg, "default_password", ""))
     )
     output_block = "output: {all: '| tee -a /dev/console'}" if console_log else ""
 
