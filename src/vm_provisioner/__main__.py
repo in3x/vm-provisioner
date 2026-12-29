@@ -198,7 +198,7 @@ def cmd_list_templates(args: argparse.Namespace) -> int:
     print(f"{'NAME':35} {'TYPE':10} {'VCPUS':6} {'MEMORY':10} {'UUID'}")
     print("-" * 90)
     for t in templates:
-        t_type = "GOLDEN" if t.get("is_golden") else "STOCK"
+        t_type = "CUSTOM" if t.get("is_golden") else "STOCK"
         mem_str = f"{t.get('memory_mb', 0)} MB"
         print(
             f"{t['name']:35} {t_type:10} {t.get('vcpus', 1):<6} {mem_str:10} {t.get('uuid', '')}"

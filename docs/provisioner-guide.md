@@ -70,7 +70,7 @@ When you run `preflight`, the tester interrogates four foundational domains on t
 The tester returns a clean, symbol-coded scorecard:
 
 * **`[✓] PASS`**: The subsystem is 100% verified and ready.
-* **`[!] WARN`**: Non-blocking notice (e.g. golden template not found, so the system will automatically fall back to direct streaming; or low storage headroom). Provisioning will succeed.
+* **`[!] WARN`**: Non-blocking notice (e.g. low storage headroom or optional advisory checks). Provisioning will proceed.
 * **`[✗] FAIL`**: Hard-blocking failure (e.g. invalid credentials, storage dataset configured read-only, missing bridge, or MAC collision). **Provisioning is halted.** Every failure includes an explicit remediation fix.
 
 ```text
@@ -111,15 +111,12 @@ flowchart TD
     BaseDriver --> XCPDriver
 ```
 
-### The Ingestion Duality: Golden Templates vs. Direct Streaming
-Every site profile supports two distinct storage deployment paths:
+### Storage Architecture: Standalone Disk Isolation
+`vm-provisioner` strictly enforces **Standalone Disk Isolation** (see [Anti-Pattern #12](anti-patterns.md#12-fast-cloning-templates-without-chain-decoupling-vhd--zfs-dependency-chains)):
 
-1. **Golden Fast-Clone Engine (Sub-Second Deployment)**:
-   * **Abstract Concept**: A golden master OS disk is ingested once onto shared or local hypervisor storage and marked read-only. New machines branch from an immutable snapshot (`@golden` on TrueNAS, or a master VDI record on XCP-ng) via copy-on-write cloning in **under 500 milliseconds**.
-   * **Network Footprint**: 0 bytes of OS data traverse the network during deployment; only the 380 KB Cloud-Init seed travels over the wire.
-2. **Direct Block Streaming (Fallback Path)**:
-   * **Abstract Concept**: When no template exists, `vm-provisioner` streams the raw OS image directly into the target virtual volume or VDI over an authenticated SSH pipe, applying in-flight console or bootloader patches without writing intermediate temporary disk copies.
-   * **Reliability**: Guarantees that any site can be deployed from scratch even on clean hypervisors with no pre-existing templates.
+* **Direct Block Streaming**: `vm-provisioner` streams the base OS image directly into the target virtual volume (zvol on TrueNAS or standalone VDI on XCP-ng) over an authenticated SSH pipe, applying in-flight console or bootloader patches without writing intermediate temporary disk copies.
+* **Zero Dependency Chains**: Every provisioned VM possesses an independent, unchained root disk. This eliminates the fatal ZFS cascade-destruction hazard (`zfs destroy -R`) and XCP-ng VHD differencing chain limits.
+* **Reliability & Idempotence**: Guarantees that any site can be deployed cleanly on any hypervisor without requiring pre-staged templates.
 
 ---
 
@@ -137,9 +134,8 @@ flowchart TD
         C5 --> C6[6. VM Name Safety]
         C6 --> C7[7. Storage Health]
         C7 --> C8[8. Dataset Writability]
-        C8 --> C9[9. Golden Template]
-        C9 --> C10[10. Network Uplink]
-        C10 --> C11[11. MAC Safety]
+        C8 --> C9[9. Network Uplink]
+        C9 --> C10[10. MAC Safety]
     end
 ```
 
@@ -177,15 +173,11 @@ flowchart TD
 * **Method**: Tests dataset creation privileges and asserts that ZFS `readonly` is `off`.
 * **Why it matters**: Prevents silent allocation failures on write-locked datasets.
 
-#### 9. Golden Template Presence
-* **Method**: Queries ZFS snapshot `@golden` or Xen template registry.
-* **Why it matters**: Validates fast-cloning readiness, providing an advance warning if the run will fall back to direct streaming.
-
-#### 10. Network Bridge & Carrier Detect
+#### 9. Network Bridge & Carrier Detect
 * **Method**: Verifies Linux Bridge (`br0`) or virtual network has active physical carrier interfaces (`LINK_STATE_UP`).
 * **Why it matters**: Prevents spawning VMs into disconnected virtual networks.
 
-#### 11. Hypervisor-Wide MAC Safety
+#### 10. Hypervisor-Wide MAC Safety
 * **Method**: Queries all virtual network interfaces across every active and stopped VM on the host.
 * **Why it matters**: Guarantees ARP collision prevention across the entire virtualization estate.
 
@@ -203,7 +195,6 @@ When pre-flight encounters issues, it halts with clear diagnostic guidance:
 | **`[✗] Memory Headroom`** | Host RAM exhausted | Lower `vm.memory_mb` in `vm-provisioner.conf` or free host RAM. |
 | **`[✗] VM Name Safety`** | Machine already exists | Run `vm-provisioner destroy <site>` or choose a new `vm.name`. |
 | **`[✗] Storage Readiness`** | Pool faulted or dataset read-only | Run `zfs set readonly=off <dataset>` or resolve pool faults. |
-| **`[!] Golden Template`** | Snapshot or master VDI not found | Run `vm-provisioner create-template <site>` to ingest template. |
 | **`[✗] Network Bridge`** | Bridge missing or link down | Set up `br0` on physical hypervisor console. |
 | **`[✗] MAC Address Safety`**| Duplicate hardware address | Run `vm-provisioner generate-mac` to assign a unique address. |
 

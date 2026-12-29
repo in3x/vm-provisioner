@@ -54,18 +54,15 @@ This document outlines the security architecture, threat model, permission struc
 - **Controls**:
   - **Hardware Bus & Storage Wiping**: On XCP-ng, the NoCloud seed drive is declared with `unpluggable: True`. As soon as `wait_for_ssh()` verifies machine initialization, `vm-provisioner` issues `VBD.unplug`, deletes the attachment record (`VBD.destroy`), and deletes the underlying VDI (`VDI.destroy`). The seed drive is physically removed from the hypervisor storage pool and guest PCI bus.
   - **Deterministic Byte Preservation**: In-flight stream modifications (`--grub-timeout [0-9]`) strictly enforce identical byte-length substitution. This eliminates memory/buffer overrun vulnerabilities and guarantees that ext4 inode pointers and block allocations remain mathematically aligned.
-  - **Golden Template Immutability**: Golden master template VDIs are marked read-only. Child VMs run on isolated copy-on-write delta VDIs, guaranteeing that child VM mutations (such as local `update-grub` runs or root filesystem updates) can never modify the golden master image.
+  - **Standalone Disk Isolation**: Virtual disks are created as independent, unchained storage volumes (zvols on TrueNAS and standalone base VDIs on XCP-ng). VMs operate with zero parent dependencies, eliminating differencing chain corruption and ZFS origin locking.
 
-### Boundary 6: ZFS Storage Clone Dependency & Mass Deletion Hazard
-- **Threat**: Accidental cascade destruction of all active virtual machine disks when managing or decommissioning TrueNAS ZFS golden templates.
-- **Vulnerability**: In ZFS, child clones (`zfs clone`) are bound to their parent snapshot. Executing recursive destruction (`zfs destroy -R` or `recursive=True`) on a parent dataset permanently eradicates every child VM disk on the pool.
+### Boundary 6: Prevention of Storage Clone Dependency Cascades
+- **Threat**: Accidental cascade destruction of all active virtual machine disks when managing or decommissioning shared hypervisor templates.
+- **Vulnerability**: In ZFS, child clones (`zfs clone`) are bound to their parent snapshot. Executing recursive destruction (`zfs destroy -R` or `recursive=True`) on a parent dataset permanently eradicates every child VM disk on the pool. Similarly, XCP-ng VHD differencing chains suffer from depth limits and risk total fleet failure if the parent VHD is damaged.
 - **Controls**:
-  - `vm-provisioner destroy-template` actively queries `zfs.snapshot.query` for dependent clones before deleting any dataset.
-  - **Fail-Closed Dependency Audit**: If TrueNAS is unreachable or returns malformed data during dependency checks, deletion is hard-blocked immediately.
-  - **Deep Origin Checking**: Inspects both `zfs.snapshot.query` clone lists and `pool.dataset.query` for datasets whose `origin` pointer links to the template snapshot or zvol.
-  - If any active child VMs exist, deletion is hard-blocked with an explicit `EXTREME DANGER` error listing the blocking child volumes.
-  - Non-recursive deletion: `vm-provisioner` strictly forbids recursive ZFS dataset deletion calls on template datasets (`recursive: False`).
-  - **Production Detachment**: Long-lived VMs can be decoupled from the parent snapshot using local ZFS replication (`zfs send | zfs receive`) as documented in [`docs/truenas-setup.md`](truenas-setup.md).
+  - **Rejection of Fast-Cloning**: `vm-provisioner` enforces Standalone Disk Isolation as an architectural standard (see [Anti-Pattern #12](anti-patterns.md#12-fast-cloning-templates-without-chain-decoupling-vhd--zfs-dependency-chains)), completely removing template clone creation from production workflows.
+  - **Independent Block Sequences**: Every VM root disk is streamed directly into a standalone zvol or base VDI with zero origin pointers or parent links.
+  - **Safe Deletions**: Deleting any VM permanently wipes only that specific virtual machine's storage without touching or risking any other machine on the cluster.
 
 ### Boundary 7: Startup Seed Image & SSH Transport Security
 - **Threat**: Interception or tampering of the ~380 KB Cloud-Init seed (`cidata.iso`) in transit or from inside the guest. The seed contains full administrative root access (SSH authorized keys, sudo rules, and network configs).

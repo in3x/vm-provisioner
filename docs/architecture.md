@@ -65,7 +65,7 @@ flowchart TD
 3. **Tier 3: XCP-ng Virtualization Pool (Production Ready)**
    - Enterprise Xen-based virtualization environment.
    - Mounts local or shared Storage Repositories (SRs, such as `"Local storage"` or TrueNAS NFS shares).
-   - Managed directly via Dom0 port 443 using native XenAPI XML-RPC, synchronous task-polling VDI streaming, secondary disk NoCloud seeding, and Golden Template fast-cloning.
+   - Managed directly via Dom0 port 443 using native XenAPI XML-RPC, synchronous task-polling VDI streaming, dual-CD optical seeding, and standalone disk isolation.
 
 4. **Tier 4: Provisioned Guest OS**
    - Headless cloud-init enabled Linux distribution (Debian 12 Bookworm or Ubuntu Server).
@@ -116,95 +116,53 @@ By configuring Netplan v2 to match on hardware MAC address (`match: { macaddress
 1. **Dynamic MAC Generation**: Every site profile is assigned a unique `52:54:00:xx:xx:xx` address upon creation via `site-profile` or `vm-provisioner generate-mac`.
 2. **Multi-Source Collision Probing**: During `validate-site` and `create`, the engine checks other site profiles, the local subnet's ARP/neighbor table (`/proc/net/arp`, `ip neigh`), and the hypervisor's registered VM hardware.
 3. **Decoupled Storage Mounts**: Guest storage mounts (e.g. NFS shares) are optional and intentionally left empty initially (`entries = []`). SSH public keys provide immediate administrative access, and `nfs-common` is pre-installed in the guest, allowing the operator to inspect and mount storage targets manually or via orchestrator once inside the VM.
-119	4. **Host Bridge Provisioning (Console Menu)**: TrueNAS SCALE hypervisor networking requires a Linux bridge (`br0`) containing the physical uplink port (`enp1s0`). Because configuring bridges in the TrueNAS Web UI causes temporary disconnection and automatic rollback, the bridge should be created via the **Console Setup Menu (`1) Configure Network Interfaces`)** on the TrueNAS machine.
-120	
-121	---
-122	
-123	## 3. Media Delivery & In-Flight Stream Synchronization
-124	
-125	### Secondary Virtual Disk Seeding (`userdevice: 1`)
-126	Traditional cloud provisioning models present NoCloud seeds as optical CD-ROM drives (`type: CD`). On XCP-ng / XenServer, attaching a VDI from a general-purpose disk Storage Repository (VHD/ext/NFS) as a CD drive causes:
-127	1. XenCenter / Xen Orchestra warning indicators (red badge showing raw UUID because the disk is not located in an ISO library SR).
-128	2. Guest kernel module auto-load timing issues (Debian cloud kernels only auto-load `isofs` on physical `/dev/sr*` devices).
-129	
-130	`vm-provisioner` solves this by attaching the seed data as a **secondary virtual disk** (`/dev/xvdb`, `userdevice: 1`, `type: Disk`, `unpluggable: True`). Cloud-Init's `DataSourceNoCloud` automatically probes all block devices, discovers the `cidata` filesystem label via `blkid`, and mounts it without optical emulation.
-131	
-132	### Synchronous Stream Flushing & Task Polling
-133	During image streaming via Dom0's HTTP PUT `/import_raw_vdi`:
-134	1. **Full Stream Read**: `urllib.request` explicitly reads the response body to EOF (`resp.read()`), ensuring all sectors are delivered before the socket closes.
-135	2. **Task State Machine**: The client captures Dom0's `task-id` HTTP header and polls XenAPI `task.get_record` until `status == "success"`. This guarantees the hypervisor and backing storage have completed writing blocks to physical media before VBDs are attached or `VM.start` is invoked.
-136	
-137	### In-Flight Stream Patcher (`_ImageStreamPatcher`)
-138	To avoid generating multi-gigabyte temporary files on the operator workstation, `vm-provisioner` uses an in-flight byte stream patcher during raw image transmission:
-139	- **GRUB Timeout (`--grub-timeout [0-9]`)**: Replaces `b"set timeout=0"` with `b"set timeout=N"` (exact 13-byte match) to provide an interactive boot countdown in XenCenter/XO.
-140	- **Primary Console Routing (`--console-log`)**: Swaps `b"console=tty0 console=ttyS0,115200"` to `b"console=ttyS0,115200 console=tty0"` (exact 33-byte match), promoting the XenCenter VGA console (`tty0`) to primary `/dev/console` so systemd startup units and Cloud-Init logs paint directly on the graphical screen. Decoupled from `--keep-cidata` so debug file retention does not silently rewrite kernel arguments.
-141	
-142	---
-143	
-144	## 4. The Golden Template Fast-Clone Architecture
-145	
-146	For high-frequency provisioning cycles over Wi-Fi, streaming 3.0 GiB OS images across the air introduces network latency, packet loss, and long wait times.
-147	
-148	```mermaid
-149	flowchart TD
-150	    subgraph Workstation [Operator Workstation - Wi-Fi]
-151	        CLI[vm-provisioner create / create-template]
-152	        SeedDisk[cidata 380 KB]
-153	    end
-154	
-155	    subgraph StoragePool [Shared TrueNAS-VMs NFS / ZFS]
-156	        GoldenVDI[(Golden Master VDI - debian-12-base)]
-157	        ChildVDI[(Child VM Delta VDI - just-in-thyme)]
-158	    end
-159	
-160	    subgraph Hypervisor [XCP-ng Dom0 / XenServer]
-161	        MasterTpl[Golden Template Record]
-162	        RunningVM[Guest VM - just-in-thyme]
-163	    end
-164	
-165	    CLI -->|One-time upload 3.0 GB| GoldenVDI
-166	    MasterTpl -.-> GoldenVDI
-167	    CLI -->|XML-RPC VM.clone: 0.5s| MasterTpl
-168	    MasterTpl -->|Copy-on-Write Clone| RunningVM
-169	    GoldenVDI -->|Read-Only Parent| ChildVDI
-170	    RunningVM --> ChildVDI
-171	    CLI -->|Stream 380 KB over Wi-Fi| SeedDisk
-172	    SeedDisk -->|Attach as userdevice 1| RunningVM
-173	```
-174	
-### Hypervisor Fast-Clone & Seeding Matrix
+4. **Host Bridge Provisioning (Console Menu)**: TrueNAS SCALE hypervisor networking requires a Linux bridge (`br0`) containing the physical uplink port (`enp1s0`). Because configuring bridges in the TrueNAS Web UI causes temporary disconnection and automatic rollback, the bridge should be created via the **Console Setup Menu (`1) Configure Network Interfaces`)** on the TrueNAS machine.
 
-| Hypervisor | Fast-Clone Primitive | Master Storage Object | Child VM Storage | NoCloud Seed Media | Ephemeral Cleanup Method |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **XCP-ng / XenServer** | Native XenAPI `VM.clone` | Read-only Golden Template Record + Master VDI | Thin CoW delta VDI on Dom0 / SR | Secondary virtual disk (`/dev/xvdb`, `userdevice: 1`) | `VBD.unplug` + `VDI.destroy` on SSH boot |
-| **TrueNAS SCALE** | Native ZFS `zfs.snapshot.clone` | `<pool>/<dataset>/<template>-disk@golden` | Cloned zvol (`/dev/zvol/<pool>/<dataset>/<vm>-disk`) | Virtual SATA CD-ROM (`cidata.iso` upload) | Local ISO wipe on SSH boot |
+---
 
-### TrueNAS SCALE ZFS Fast-Clone Topology
+## 3. Media Delivery & In-Flight Stream Synchronization
 
-```mermaid
-flowchart TD
-    subgraph StoragePool [TrueNAS ZFS Storage Pool]
-        MasterZvol[<pool>/<dataset>/debian-12-golden-disk]
-        MasterSnap[<pool>/<dataset>/debian-12-golden-disk@golden]
-        MasterZvol --> MasterSnap
-        ChildZvol[<pool>/<dataset>/app-node-01-disk]
-        MasterSnap -.->|Copy-on-Write Origin Lock| ChildZvol
-    end
+### Secondary Virtual Disk Seeding (`userdevice: 1`)
+Traditional cloud provisioning models present NoCloud seeds as optical CD-ROM drives (`type: CD`). On XCP-ng / XenServer, attaching a VDI from a general-purpose disk Storage Repository (VHD/ext/NFS) as a CD drive causes:
+1. XenCenter / Xen Orchestra warning indicators (red badge showing raw UUID because the disk is not located in an ISO library SR).
+2. Guest kernel module auto-load timing issues (Debian cloud kernels only auto-load `isofs` on physical `/dev/sr*` devices).
 
-    subgraph Compute [TrueNAS KVM Middleware]
-        VM[KVM Virtual Machine - app-node-01]
-        CDROM[SATA CD-ROM - cidata.iso]
-    end
+`vm-provisioner` solves this by attaching the seed data as a **secondary virtual disk** (`/dev/xvdb`, `userdevice: 1`, `type: Disk`, `unpluggable: True`). Cloud-Init's `DataSourceNoCloud` automatically probes all block devices, discovers the `cidata` filesystem label via `blkid`, and mounts it without optical emulation.
 
-    VM -->|bootindex 1: VirtIO Disk| ChildZvol
-    VM -->|bootindex 2: NoCloud Seed| CDROM
-```
+### Synchronous Stream Flushing & Task Polling
+During image streaming via Dom0's HTTP PUT `/import_raw_vdi`:
+1. **Full Stream Read**: `urllib.request` explicitly reads the response body to EOF (`resp.read()`), ensuring all sectors are delivered before the socket closes.
+2. **Task State Machine**: The client captures Dom0's `task-id` HTTP header and polls XenAPI `task.get_record` until `status == "success"`. This guarantees the hypervisor and backing storage have completed writing blocks to physical media before VBDs are attached or `VM.start` is invoked.
 
-### Lifecycle Operations:
-1. **One-Time Master Ingestion (`create-template`)**: The pristine OS image is uploaded once to the Storage Repository (XCP-ng) or streamed to a master zvol with `@golden` snapshot (TrueNAS), configured with a default 5-second GRUB window.
-2. **Instant Sub-Second Provisioning (`create`)**: `VM.clone` (XCP-ng) or `zfs.snapshot.clone` (TrueNAS) clones the template in **under 500 milliseconds**.
-3. **Minimal Over-The-Air Data**: Only the 380 KB Cloud-Init seed travels over Wi-Fi, reducing total VM deployment time from ~5 minutes to **under 5 seconds**.
-4. **Steady-State Autonomy**: Cloud-Init applies the site profile's specific `grub_timeout` into `/etc/default/grub.d/99-timeout.cfg` on the child disk; the master template remains pristine and locked.
+### In-Flight Stream Patcher (`_ImageStreamPatcher`)
+To avoid generating multi-gigabyte temporary files on the operator workstation, `vm-provisioner` uses an in-flight byte stream patcher during raw image transmission:
+- **GRUB Timeout (`--grub-timeout [0-9]`)**: Replaces `b"set timeout=0"` with `b"set timeout=N"` (exact 13-byte match) to provide an interactive boot countdown in XenCenter/XO.
+- **Primary Console Routing (`--console-log`)**: Swaps `b"console=tty0 console=ttyS0,115200"` to `b"console=ttyS0,115200 console=tty0"` (exact 33-byte match), promoting the XenCenter VGA console (`tty0`) to primary `/dev/console` so systemd startup units and Cloud-Init logs paint directly on the graphical screen. Decoupled from `--keep-cidata` so debug file retention does not silently rewrite kernel arguments.
+
+---
+
+## 4. Standalone Disk Isolation (Zero-Dependency Storage Architecture)
+
+ strictly rejects hypervisor fast-cloning (see [Anti-Pattern #12](anti-patterns.md#12-fast-cloning-templates-without-chain-decoupling-vhd--zfs-dependency-chains)). While fast-cloning trades a few seconds of initial transfer time for instant instantiation, it introduces catastrophic, long-term storage dependencies:
+
+* **XCP-ng / XenServer (VHD Differencing Chains)**: Fast-cloning ties child VHDs to parent template VHDs. Over time, snapshots and chains rapidly approach Xen 30-VHD limit, cause heavy read-latency amplification, block leaf-coalesce operations on NFS SRs, and risk corrupting all child VMs if the parent VHD is ever damaged or moved.
+* **TrueNAS SCALE (ZFS Snapshot Locks & Cascade Deletion)**: A  is permanently locked to its origin snapshot (). Running recursive dataset destruction () on the parent template instantly eradicates every production VM cloned from it.
+
+### The Standalone Streaming Solution
+
+
+
+### Standalone Storage Matrix
+
+| Hypervisor | Storage Primitive | Isolation Guarantee | NoCloud Seed Media | Ephemeral Cleanup Method |
+| :--- | :--- | :--- | :--- | :--- |
+| **XCP-ng / XenServer** | Standalone Base VDI on SR | Zero VHD differencing chains; flat leaf disk | Virtual CD-ROM drive () |  on completion |
+| **TrueNAS SCALE** | Independent zvol () | Zero origin links; independent block sequence | Virtual SATA CD-ROM ( upload) | Automatic ISO cleanup on completion |
+
+### Lifecycle Invariants:
+1. **Total Isolation**: Every virtual machine owns its own storage blocks from day one.
+2. **Safe Deletions**: Any VM can be destroyed, scrubbed, or encrypted without risking any parent template or sibling virtual machine.
+3. **Automated Dual-CD Optical Seeding**: On XCP-ng, the machine boots with both  and the official  attached as virtual CD drives. Cloud-Init extracts and installs the official guest utilities during  without requiring internet connectivity.
 
 ---
 

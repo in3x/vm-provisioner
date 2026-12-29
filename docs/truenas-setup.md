@@ -72,15 +72,26 @@ This initializes:
 * `~/.config/vm-provisioner/site-conf/truenas-test-vm/vm-provisioner.conf` (machine configuration)
 * `~/.config/vm-provisioner/secrets/truenas-test-vm.toml` (external credentials, chmod 0600)
 
-### B. Add Your API Token
-Open the external secrets file using `vm-provisioner edit` (or `admin/site-profile.sh --secrets`):
+### B. Add Your API Token & Emergency Credentials
+Open the external secrets file using `vm-provisioner edit` (or `site-profile --secrets`):
 ```bash
 vm-provisioner edit truenas-test-vm --secrets
 ```
-Paste your TrueNAS API key into the credentials file (enforcing permissions `0600`):
+Paste your TrueNAS API key and optional emergency console password into the credentials file (enforcing permissions `0600`):
 ```toml
 # ~/.config/vm-provisioner/secrets/truenas-test-vm.toml
 hypervisor_token = "YOUR_TRUENAS_API_KEY_HERE"
+
+[identity]
+# Emergency console / serial troubleshooting password for guest accounts.
+# This password is automatically applied to both:
+#   1. `root` (system superuser)
+#   2. `admin` (the break-glass administrative account, UID 1000)
+#
+# When disable_password_auth = true in vm-provisioner.conf (default), this password
+# authenticates strictly on the local hypervisor VNC/serial console for out-of-band
+# emergency recovery, while remote SSH remains strictly key-only.
+default_password = "YOUR_EMERGENCY_CONSOLE_PASSWORD_HERE"
 ```
 *(Tip: Run `vm-provisioner show-path truenas-test-vm` at any time to view the exact filesystem paths).*
 
@@ -268,59 +279,9 @@ To accommodate this extreme danger safely, `vm-provisioner` enforces strict safe
 
 ---
 
-### Operational Walkthrough: Using TrueNAS Golden Templates
+### Operational Architecture: Standalone Zvol Streaming
 
-#### Step 1: Ingest the Golden Template (One-Time Setup)
-Stream the 3.0 GiB base image once to TrueNAS to create the golden zvol and snapshot:
-```bash
-vm-provisioner create-template truenas-test-vm --name debian-12-golden
-```
-This creates:
-* `/dev/zvol/<pool>/vms/debian-12-golden-disk`
-* Snapshot: `<pool>/vms/debian-12-golden-disk@golden`
-
-#### Step 2: Instant VM Fast-Cloning
-In `~/.config/vm-provisioner/site-conf/<site>/vm-provisioner.conf`, declare the template:
-```toml
-[vm]
-name = "app-node-01"
-template = "debian-12-golden"
-vcpus = 2
-memory_mb = 4096
-disk_gb = 64
-```
-Run creation:
-```bash
-vm-provisioner create app-node-01 --wait
-```
-* TrueNAS clones the zvol in **0.01 seconds** (`zfs.snapshot.clone`).
-* The 3.0 GiB upload over Wi-Fi is **100% skipped**.
-* The VM boots in seconds.
-
-#### Step 3: Safe Template Decommissioning
-When upgrading base OS images, delete the child VMs first:
-```bash
-# 1. Destroy child VMs first
-vm-provisioner destroy app-node-01
-ssh root@<truenas-host-ip> "zfs destroy <pool>/vms/app-node-01-disk"
-
-# 2. Safely destroy the golden template (guardrail will verify 0 clones remain)
-vm-provisioner destroy-template truenas-test-vm --name debian-12-golden
-```
-
-#### Step 4: Detaching a Long-Lived VM from the Golden Template (`zfs send` / `zfs receive`)
-If an ephemeral VM evolves into a permanent production host, you can sever its storage dependency on the `@golden` snapshot without downtime:
-
-1. Create a point-in-time snapshot of the child zvol:
-   ```bash
-   ssh root@<truenas-host-ip> "zfs snapshot <pool>/vms/app-node-01-disk@detach"
-   ```
-2. Replicate it to a new standalone zvol (creates a fully independent block sequence):
-   ```bash
-   ssh root@<truenas-host-ip> "zfs send <pool>/vms/app-node-01-disk@detach | zfs receive <pool>/vms/app-node-01-standalone-disk"
-   ```
-3. Swap the zvol in place:
-   ```bash
-   ssh root@<truenas-host-ip> "zfs destroy <pool>/vms/app-node-01-disk && zfs rename <pool>/vms/app-node-01-standalone-disk <pool>/vms/app-node-01-disk"
-   ```
-The child zvol is now a standalone volume with zero origin links to `<pool>/vms/debian-12-golden-disk@golden`, freeing the golden template to be upgraded or deleted.
+To eliminate the cascade destruction risks of ZFS clone chains, `vm-provisioner` provisions every TrueNAS VM using **direct zvol streaming**:
+1. It creates an independent zvol (`<pool>/<dataset>/<vm_name>-disk`) with no origin link or parent snapshot.
+2. It streams the verified OS image directly to the zvol over an authenticated SSH pipe.
+3. Every virtual machine can be created, destroyed, snapshot, or backed up in total isolation without risking any other virtual machine on the storage pool.

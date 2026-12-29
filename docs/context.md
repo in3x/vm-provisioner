@@ -1,7 +1,7 @@
 # Context & Session Handoff: VM-Provisioner
 
-**Session Date**: 2026-12-23  
-**Status**: TrueNAS SCALE 100% Verified | XCP-ng 100% Verified | Golden Templates Implemented
+**Session Date**: 2026-12-29  
+**Status**: TrueNAS SCALE 100% Verified | XCP-ng 100% Verified | Standalone Disk Isolation Standard Enforced
 
 ---
 
@@ -32,11 +32,10 @@ During this session, we resolved critical hypervisor media, timing, console, and
    - Added manual CLI command: `vm-provisioner cleanup-seed [SITE]`.
    - Added `--keep-cidata` retention flag to keep `/dev/xvdb` attached and dump rendered templates into `site-conf/<site>/artifacts/` for debugging.
 
-6. **Golden Template Fast-Clone Engine Implemented (Zero Wi-Fi Transfers)**:
-   - Added `create-template`, `destroy-template`, and `list-templates` commands across `BaseDriver`, `XCPngDriver`, and `TrueNASDriver`.
-   - **XCP-ng**: Pre-stages master VDI on `TrueNAS-VMs` / `Local storage`; `create_vm` detects pre-attached disk and uses copy-on-write `VM.clone` in **under 500 milliseconds**, completely skipping the 3.0 GiB upload over Wi-Fi.
-   - **TrueNAS SCALE**: Pre-stages golden zvol snapshot (`@golden`) and fast-clones in 0.01s via `zfs.snapshot.clone`.
-   - **ZFS Clone Safety Guardrail ("Extreme Danger")**: `destroy_template` actively queries `zfs.snapshot.query` and hard-blocks deletion if any active child VMs depend on the snapshot.
+6. **Standalone Disk Isolation Enforced (Anti-Pattern #12)**:
+   - Rejected hypervisor fast-cloning (`zfs clone` and VHD differencing trees) due to catastrophic dependency chains, VHD depth limits, and ZFS cascade destruction risks.
+   - All VMs provisioned as independent, standalone disks (zvols on TrueNAS and flat base VDIs on XCP-ng).
+   - Removed `create-template` and `destroy-template` CLI subcommands.
 
 7. **Documentation & Standards Architecture**:
    - Created standalone [`docs/truenas-setup.md`](truenas-setup.md), removing 200+ lines of clutter from `README.md`.
@@ -63,7 +62,7 @@ During this session, we resolved critical hypervisor media, timing, console, and
 In `vm-provisioner`:
 * Parent commit: `xqnxtsyn 446d0bd0` (`Refactor README and align TrueNAS and XCP-ng guides to hypervisor-doc-pattern`)
 * Working copy contains:
-  * Golden Template engine (`create-template`, `destroy-template`, `list-templates` in `base_driver.py`, `xcpng.py`, `truenas.py`, `__main__.py`).
+  * Standalone Disk Isolation engine enforcing decoupled zvols and flat base VDIs.
   * Safety checks for ZFS clones in `truenas.py`.
   * Unit tests in `tests/test_provisioner.py`.
   * Expanded documentation in `README.md`, `docs/xcpng-setup.md`, `docs/truenas-setup.md`, `docs/security.md`, and `docs/context.md`.
@@ -76,14 +75,8 @@ In `vm-provisioner`:
 # Provision with full live console debugging and GRUB delay:
 vm-provisioner create just-in-thyme --wait --keep-cidata --grub-timeout 5 --console-log
 
-# Build a golden template (one-time ingestion, 0 bytes over Wi-Fi on subsequent creates):
-vm-provisioner create-template just-in-thyme --name debian-12-golden
-
-# List all templates on hypervisor (shows GOLDEN vs STOCK):
+# List all base templates on hypervisor:
 vm-provisioner list-templates just-in-thyme
-
-# Delete a golden template:
-vm-provisioner destroy-template just-in-thyme --name debian-12-golden
 
 # Clean up seed drive if --keep-cidata was used:
 vm-provisioner cleanup-seed just-in-thyme
@@ -102,9 +95,5 @@ vm-provisioner destroy just-in-thyme
 
 ## 5. Next Steps for Fresh Session
 
-1. **Review and Seal Revisions**:
-   Execute `mark it` or `ship it` to commit the Golden Template implementation and documentation updates into version control.
-2. **Test Golden Template Fast-Cloning Live**:
-   * Build the template once: `vm-provisioner create-template just-in-thyme --name debian-12-golden`
-   * Set `template = "debian-12-golden"` in `vm-provisioner edit just-in-thyme`
-   * Run `vm-provisioner create just-in-thyme --wait` to verify sub-second copy-on-write provisioning over the network.
+1. **Verify Standalone Provisioning**:
+   Run `vm-provisioner create just-in-thyme --wait` to verify standalone disk streaming and automated guest-tools installation.

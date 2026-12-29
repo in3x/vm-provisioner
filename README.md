@@ -16,9 +16,9 @@ lifecycle and profile management.
 Detailed architectural, technical, and operational specifications are available in `docs/`:
 
 - [**VM-Provisioner Operator Guide**](docs/provisioner-guide.md): Vendor-agnostic command guide, simplified and detailed pre-flight tester specifications, and diagnostic scorecard resolution.
-- [**System Architecture & Topology**](docs/architecture.md): 4-tier model, WSL vs TrueNAS vs XCP-ng, 90/10 split, data flows, account boundary segregation, and Golden Template fast-clone topology.
+- [**System Architecture & Topology**](docs/architecture.md): 4-tier model, WSL vs TrueNAS vs XCP-ng, 90/10 split, data flows, account boundary segregation, and standalone storage isolation.
 - [**TrueNAS SCALE Hypervisor Setup**](docs/truenas-setup.md): ZFS storage preparation, dedicated service account creation, physical console Linux bridge (`br0`) setup, minimal config, and full development lifecycle.
-- [**XCP-ng / XenServer Hypervisor Setup**](docs/xcpng-setup.md): Native XenAPI XML-RPC provisioning, Storage Repository selection, secondary virtual disk NoCloud seeding (`/dev/xvdb`), in-flight console/timeout stream patching, and Golden Template fast-cloning.
+- [**XCP-ng / XenServer Hypervisor Setup**](docs/xcpng-setup.md): Native XenAPI XML-RPC provisioning, Storage Repository selection, secondary virtual disk NoCloud seeding, in-flight console stream patching, and standalone disk isolation.
 - [**Design & Specifications**](docs/design.md): Two-stage XDG configuration lifecycle, deterministic site resolution, Netplan MAC matching, in-flight byte patching (`_ImageStreamPatcher`), and secondary disk ephemeral wipe.
 - [**Security & Threat Model**](docs/security.md): Security boundaries, external secrets (`chmod 0600`), cryptographic SHA256 image verification, ephemeral bootstrap secret wiping, and guest hardening.
 - [**Anti-Patterns Catalog**](docs/anti-patterns.md): Documented architectural traps, failed patterns, and approved alternatives.
@@ -64,12 +64,12 @@ site-conf/<site>/vm-provisioner.conf ──► config.py (validate) ──► cl
   - `--console-log` / `--keep-cidata`: Swaps kernel console priority (`console=ttyS0,115200 console=tty0`,
     exact 33-byte match) and injects `output: {all: '| tee -a /dev/console'}` into Cloud-Init, streaming
     all systemd startup units and Cloud-Init execution steps live to the graphical screen.
-- **Golden Template Fast-Clone Architecture (Zero-Wi-Fi Provisioning):**
-  To avoid transferring 3.0 GiB OS images over wireless connections on every deployment,
-  the master OS disk can be staged once as a golden template on hypervisor storage:
-  - **XCP-ng**: Native copy-on-write `VM.clone` of a registered golden template record with read-only parent VDI on Dom0/SR, paired with an ephemeral secondary virtual disk (`/dev/xvdb`) for NoCloud `cidata`.
-  - **TrueNAS SCALE**: Native `zfs.snapshot.clone` of `<pool>/<dataset>/<template>-disk@golden` zvol, paired with a virtual SATA CD-ROM ISO for NoCloud `cidata`.
-  New VMs are created in **under 500 milliseconds**, leaving only the tiny 380 KB Cloud-Init seed to traverse the network.
+- **Standalone Disk Isolation (Zero-Dependency Storage Architecture):**
+  To avoid dangerous storage dependency chains (VHD differencing chain depth limits on XCP-ng and ZFS cascade-destruction hazards on TrueNAS; see [Anti-Pattern #12](docs/anti-patterns.md#12-fast-cloning-templates-without-chain-decoupling-vhd--zfs-dependency-chains)),
+  `vm-provisioner` strictly provisions standalone, decoupled root disks:
+  - **XCP-ng**: Allocated as an independent base VDI on Dom0/SR, paired with an ephemeral virtual CD-ROM drive for NoCloud `cidata` and auto-mounted official guest tools.
+  - **TrueNAS SCALE**: Streamed directly into an independent zvol, paired with a virtual SATA CD-ROM for NoCloud `cidata`.
+  Every VM is 100% self-contained with zero parent dependencies, allowing individual machines to be destroyed, snapshot, or encrypted without risking any other virtual machine.
 - **Cross-hypervisor networking & collision prevention:**
   `cloud-init/network-config.tpl` matches NICs by **MAC address**
   (`match: { macaddress: "..." }`) in Netplan v2 — never by kernel interface name
@@ -140,7 +140,7 @@ When installed via [`scripts/install.sh`](#scriptsinstallsh), the zipapp is plac
 Dedicated, step-by-step guides for preparing your hypervisors:
 
 * **[TrueNAS SCALE Setup Guide](docs/truenas-setup.md)**: ZFS storage pool and dataset preparation, dedicated service account creation, and the reliable physical console Linux Bridge (`br0`) setup.
-* **[XCP-ng / XenServer Setup Guide](docs/xcpng-setup.md)**: Native XenAPI Dom0 communication, Storage Repository (SR) selection, secondary virtual disk seeding, and Golden Template fast-cloning.
+* **[XCP-ng / XenServer Setup Guide](docs/xcpng-setup.md)**: Native XenAPI Dom0 communication, Storage Repository (SR) selection, dual-CD optical seeding, and standalone disk isolation.
 
 ---
 
@@ -250,11 +250,12 @@ vm-provisioner get-image-hash [TARGET] [--update]
 ## Security Best Practices
 
 1. **External Secrets Outside VCS**: Secrets are stored outside the repository tree in `~/.config/vm-provisioner/secrets/<site>.toml` with permissions strictly enforced at `chmod 600` (directory `0700`).
-2. **Zero-Symlinks Rule**: `vm-provisioner` avoids placing symlinks to secrets inside the repository, preventing accidental leaks during `git`, `tar -h`, or directory transfers.
-3. **Pre-Flight User Access Audit**: `validate-site` proactively checks that every Cloud-Init user has valid SSH keys or console passwords before provisioning to prevent guest lockout.
-4. **Verify SSL**: Always set `verify_ssl = true` in production environments.
-5. **Isolated Storage**: Ensure ZFS datasets used for VMs do not expose sensitive host mountpoints.
-6. **Guest Security**: The default cloud-init profile enforces `ufw` firewall activation, disables SSH password authentication, and isolates break-glass access under `/usr/local/home/`.
+2. **Emergency Break-Glass Credentials**: When `default_password` is declared in external secrets, it applies simultaneously to both **`root`** (superuser) and the break-glass user (**`admin`**, UID 1000). When `disable_password_auth = true` (default), this password authenticates exclusively on the local hypervisor VNC/serial console for out-of-band disaster recovery, while remote SSH remains strictly key-only. Full credential mechanics are documented in the hypervisor-specific guides ([`docs/truenas-setup.md`](docs/truenas-setup.md#2-minimal-site-profile-configuration) and [`docs/xcpng-setup.md`](docs/xcpng-setup.md#2-minimal-site-profile-configuration)).
+3. **Zero-Symlinks Rule**: `vm-provisioner` avoids placing symlinks to secrets inside the repository, preventing accidental leaks during `git`, `tar -h`, or directory transfers.
+4. **Pre-Flight User Access Audit**: `validate-site` proactively checks that every Cloud-Init user has valid SSH keys or console passwords before provisioning to prevent guest lockout.
+5. **Verify SSL**: Always set `verify_ssl = true` in production environments.
+6. **Isolated Storage**: Ensure ZFS datasets used for VMs do not expose sensitive host mountpoints.
+7. **Guest Security**: The default cloud-init profile enforces `ufw` firewall activation, disables SSH password authentication, and isolates break-glass access under `/usr/local/home/`.
 
 ## Canonical UID / GID Architecture
 
@@ -419,7 +420,7 @@ Available on all `vm-provisioner` commands:
 
 ### `vm-provisioner preflight`
 * **Syntax**: `vm-provisioner preflight [SITE]`
-* **Purpose**: Actively probes the hypervisor host over its control plane before provisioning. Checks API authentication, Xen HVM / KVM hardware extensions, available memory headroom, storage pool / SR health, write permissions on parent dataset, golden template presence, network bridge uplink, and MAC uniqueness.
+* **Purpose**: Actively probes the hypervisor host over its control plane before provisioning. Checks API authentication, Xen HVM / KVM hardware extensions, available memory headroom, storage pool / SR health, write permissions on parent dataset, network bridge uplink, and MAC uniqueness.
 * **Example**:
   ```bash
   vm-provisioner preflight just-in-thyme
